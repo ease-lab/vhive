@@ -39,6 +39,11 @@ func SetupMasterNode(stockContainerd string, useNFTables bool) error {
 		return err
 	}
 
+	// With -k8s-only the cluster is complete once its pod network is up.
+	if configs.VHive.K8sOnly {
+		return nil
+	}
+
 	err = InstallMetalLB()
 	if err != nil {
 		return err

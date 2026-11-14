@@ -30,6 +30,16 @@ type VHiveConfigStruct struct {
 	VHiveRepoUrl                    string
 	VHiveSetupConfigPath            string
 	ForceRemote                     bool
+	// K8sOnly sets up Kubernetes and its pod network alone: no Knative,
+	// Istio, MetalLB, local registry or Knative CLI.
+	K8sOnly bool
+	// InitOnly stops create_multinode_cluster once kubeadm init has written
+	// the join information, before it waits for workers and sets up the master
+	// node, so it needs no answer on the terminal.
+	InitOnly bool
+	// ContainerdService makes setup_node install and start containerd as a
+	// systemd service.
+	ContainerdService bool
 }
 
 var VHive = VHiveConfigStruct{

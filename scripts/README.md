@@ -75,7 +75,29 @@ Besides, when the current directory is a vHive repo or the `--vhive-repo-dir` op
 ```
 
 
-### 3.5 Migrate from Legacy Shell Scripts
+### 3.5 Set up Kubernetes without the Serverless Stack
+By default the setup_tool installs Knative, Istio, MetalLB and a local registry on top of Kubernetes. **To set up Kubernetes and its pod network (Calico) only**, provide the `--k8s-only` option, with `stock-only` containerd; it also skips building the Knative CLI on each node.
+
+Two more options let another tool drive the setup without a terminal:
+- `--containerd-service` makes `setup_node` install and start containerd as a systemd service, instead of leaving containerd to be started by hand, so it survives a reboot.
+- `--init-only` makes `create_multinode_cluster` stop after `kubeadm init`, once `masterKey.yaml` holds the join command, instead of asking whether the workers have joined. Join the workers, then run `setup_master_node` to finish.
+
+```bash
+# On every node
+./setup_tool --k8s-only --containerd-service setup_node stock-only
+# On the master
+./setup_tool --k8s-only --init-only create_multinode_cluster stock-only
+# On each worker: set up its kubelet, then join with the command in the master's masterKey.yaml
+./setup_tool setup_worker_kubelet stock-only
+sudo kubeadm join <address>:<port> --token <token> --discovery-token-ca-cert-hash <hash>
+# On the master, once every worker has joined
+./setup_tool --k8s-only setup_master_node stock-only
+```
+
+Without these options the setup_tool behaves as before.
+
+
+### 3.6 Migrate from Legacy Shell Scripts
 Just type the name of the original shell script and append corresponding parameters behind. For example:
 ```bash
 # Legacy ==>
