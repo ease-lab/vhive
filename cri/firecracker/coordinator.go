@@ -102,6 +102,15 @@ func (c *coordinator) stopVM(ctx context.Context, containerID string) error {
 		return nil
 	}
 
+	// A per-pod VM outlives its containers (a restarted container reuses it);
+	// StopPodSandbox tears it down.
+	if fi.perPodVM {
+		return nil
+	}
+	if fi.firecrackerVM != nil {
+		return fi.firecrackerVM.release(ctx)
+	}
+
 	if c.orch != nil && c.orch.GetSnapshotsEnabled() && !fi.SnapBooted {
 		err := c.orchCreateSnapshot(ctx, fi)
 		if err != nil {

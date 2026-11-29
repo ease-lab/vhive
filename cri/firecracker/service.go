@@ -25,11 +25,13 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/vhive-serverless/vhive/common"
 	"github.com/vhive-serverless/vhive/cri"
+	"github.com/vhive-serverless/vhive/cri/firecracker/rootfs"
 	"github.com/vhive-serverless/vhive/ctriface"
 	criapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -41,6 +43,18 @@ const (
 	guestPortEnv      = "GUEST_PORT"
 	guestImageEnv     = "GUEST_IMAGE"
 	revisionEnv       = "K_REVISION"
+
+	// Prototype: a GUEST_IMAGE of firecrackerGuestImage routes the function to
+	// a standalone Firecracker VM (see firecracker.go), booted for the first
+	// pod and torn down after the last one.
+	firecrackerGuestImage = "firecracker-vm://webvm"
+	firecrackerGuestPort  = "80"
+
+	// Prototype: a GUEST_IMAGE of firecrackerPodGuestImage gives each pod
+	// sandbox its own standalone Firecracker VM in a numbered slot (see
+	// podvm.go), booted by the sandbox's first user container and torn down
+	// by StopPodSandbox.
+	firecrackerPodGuestImage = "firecracker-vm://pod"
 )
 
 type FirecrackerService struct {
@@ -51,6 +65,19 @@ type FirecrackerService struct {
 	coordinator *coordinator
 
 	vmConfigs map[string]*VMConfig
+
+	fcwebvm *firecrackerVM
+	podvms  *podVMs
+
+	// firecracker-vm://image (imagevm.go)
+	images    imageDisks
+	nameImage imageNamer
+
+	// Crash reporting for image VMs (appexit.go).
+	exitMu    sync.Mutex
+	imageUC   map[string]string        // sandbox ID -> its current user container ID
+	appExited map[string]appExit       // user container ID -> how its VM's app ended
+	vmLogs    map[string]*logForwarder // sandbox ID -> VM console -> container log (vmlogs.go)
 }
 
 // VMConfig wraps the IP and port of the guest VM
@@ -69,6 +96,17 @@ func NewFirecrackerService(orch *ctriface.Orchestrator) (*FirecrackerService, er
 	fs.stockRuntimeClient = stockRuntimeClient
 	fs.coordinator = newFirecrackerCoordinator(orch)
 	fs.vmConfigs = make(map[string]*VMConfig)
+	fs.fcwebvm = newFirecrackerVM(firecrackerGuestPort)
+	fs.podvms = newPodVMs(newRealPodVM)
+	fs.podvms.onAppExit = fs.imageAppExited
+	fs.podvms.sweep()
+	fs.images = rootfs.NewDefault()
+	stockImageClient, err := cri.NewStockImageServiceClient()
+	if err != nil {
+		// Only image IDs need it; FC_IMAGE and named images still work.
+		log.WithError(err).Warn("no stock image service client; firecracker-vm://image needs FC_IMAGE for image IDs")
+	}
+	fs.nameImage = stockImageNamer(stockImageClient)
 	return fs, nil
 }
 
@@ -112,6 +150,52 @@ func (fs *FirecrackerService) createUserContainer(ctx context.Context, r *criapi
 		return nil, err
 	}
 
+	if guestImage == firecrackerGuestImage {
+		guestIP, err := fs.fcwebvm.acquire(ctx)
+
+		// Wait for placeholder UC to be created
+		<-stockDone
+
+		if err != nil {
+			log.WithError(err).Error("failed to start Firecracker VM")
+			return nil, err
+		}
+
+		if stockErr != nil {
+			log.WithError(stockErr).Error("failed to create container")
+			fs.releaseFirecrackerVM()
+			return nil, stockErr
+		}
+
+		// Registered like a firecracker-containerd instance so that
+		// RemoveContainer's stopVM releases the VM when Knative removes the pod.
+		if err := fs.coordinator.insertActive(stockResp.ContainerId, newFirecrackerFuncInstance(fs.fcwebvm)); err != nil {
+			log.WithError(err).Error("failed to insert active VM")
+			fs.releaseFirecrackerVM()
+			return nil, err
+		}
+
+		vmConfig := &VMConfig{guestIP: guestIP, guestPort: firecrackerGuestPort}
+		fs.insertVMConfig(r.GetPodSandboxId(), vmConfig)
+
+		return stockResp, nil
+	}
+
+	if guestImage == firecrackerPodGuestImage {
+		// The function's FC_* env sizes its VM; a bad value fails the create
+		// before anything boots.
+		prepare := func() (fcwebConfig, string, error) {
+			cfg, err := fcwebConfigFromEnv(containerEnvGetter(r.GetConfig()))
+			return cfg, firecrackerGuestPort, err
+		}
+		return fs.createPodVMUserContainer(ctx, r, prepare, stockDone, &stockResp, &stockErr)
+	}
+
+	if guestImage == firecrackerImageGuestImage {
+		prepare := func() (fcwebConfig, string, error) { return fs.imageVMConfig(ctx, r) }
+		return fs.createPodVMUserContainer(ctx, r, prepare, stockDone, &stockResp, &stockErr)
+	}
+
 	revision, err := getEnvVal(revisionEnv, config)
 	if err != nil {
 		log.WithError(err).Error()
@@ -153,6 +237,84 @@ func (fs *FirecrackerService) createUserContainer(ctx context.Context, r *criapi
 	return stockResp, stockErr
 }
 
+// createPodVMUserContainer boots (or, on a container restart, reuses) the
+// sandbox's own Firecracker VM while containerd creates the placeholder user
+// container. prepare gives the VM's config and the guest port queue-proxy
+// forwards to; it runs before anything boots, so its error leaves nothing
+// behind. If this create fails, a VM it booted is torn down and the
+// placeholder is removed; a VM it merely reused keeps running.
+func (fs *FirecrackerService) createPodVMUserContainer(ctx context.Context, r *criapi.CreateContainerRequest,
+	prepare func() (fcwebConfig, string, error),
+	stockDone <-chan struct{}, stockResp **criapi.CreateContainerResponse, stockErr *error) (*criapi.CreateContainerResponse, error) {
+	sandboxID := r.GetPodSandboxId()
+	var (
+		guestIP, vmID string
+		fresh         bool
+	)
+	cfg, guestPort, err := prepare()
+	if err != nil {
+		err = fmt.Errorf("per-pod Firecracker VM config: %w", err)
+	} else {
+		guestIP, vmID, fresh, err = fs.podvms.acquire(ctx, sandboxID, cfg)
+	}
+
+	// Wait for placeholder UC to be created
+	<-stockDone
+
+	fail := func(err error, msg string) (*criapi.CreateContainerResponse, error) {
+		log.WithError(err).WithField("sandbox", sandboxID).Error(msg)
+		if fresh {
+			if serr := fs.podvms.stop(sandboxID); serr != nil {
+				log.WithError(serr).Error("failed to stop per-pod Firecracker VM")
+			}
+		}
+		if *stockErr == nil {
+			fs.removePlaceholder((*stockResp).GetContainerId())
+		}
+		return nil, err
+	}
+
+	if err != nil {
+		return fail(err, "failed to start per-pod Firecracker VM")
+	}
+	if *stockErr != nil {
+		return fail(*stockErr, "failed to create container")
+	}
+	if err := fs.coordinator.insertActive((*stockResp).ContainerId, newPodFuncInstance(vmID)); err != nil {
+		return fail(err, "failed to insert active VM")
+	}
+
+	fs.insertVMConfig(sandboxID, &VMConfig{guestIP: guestIP, guestPort: guestPort})
+	if cfg.StatusDrive {
+		fs.trackImageContainer(sandboxID, (*stockResp).ContainerId)
+		fs.startVMLog(sandboxID, r, fresh)
+	}
+	return *stockResp, nil
+}
+
+// removePlaceholder deletes the placeholder user container of a failed
+// per-pod create, so that kubelet's retry starts from a clean sandbox.
+func (fs *FirecrackerService) removePlaceholder(containerID string) {
+	if containerID == "" {
+		return
+	}
+	if _, err := fs.stockRuntimeClient.RemoveContainer(context.Background(), &criapi.RemoveContainerRequest{ContainerId: containerID}); err != nil {
+		log.WithError(err).WithField("containerID", containerID).Error("failed to remove placeholder container")
+	}
+}
+
+// StopPodSandbox tears down the sandbox's per-pod Firecracker VM, if any, then
+// forwards to containerd and returns its answer unchanged. Calling it again
+// for the same sandbox is harmless.
+func (fs *FirecrackerService) StopPodSandbox(ctx context.Context, r *criapi.StopPodSandboxRequest) (*criapi.StopPodSandboxResponse, error) {
+	fs.untrackSandbox(r.GetPodSandboxId())
+	if err := fs.podvms.stop(r.GetPodSandboxId()); err != nil {
+		log.WithError(err).WithField("sandbox", r.GetPodSandboxId()).Error("failed to stop per-pod Firecracker VM")
+	}
+	fs.stopVMLog(r.GetPodSandboxId()) // after the VM is down, so its last lines are copied
+	return fs.stockRuntimeClient.StopPodSandbox(ctx, r)
+}
+
 func (fs *FirecrackerService) createQueueProxy(ctx context.Context, r *criapi.CreateContainerRequest) (*criapi.CreateContainerResponse, error) {
 	vmConfig, err := fs.getVMConfig(r.GetPodSandboxId())
 	if err != nil {
@@ -178,6 +340,7 @@ func (fs *FirecrackerService) createQueueProxy(ctx context.Context, r *criapi.Cr
 func (fs *FirecrackerService) RemoveContainer(ctx context.Context, r *criapi.RemoveContainerRequest) (*criapi.RemoveContainerResponse, error) {
 	log.Debugf("RemoveContainer for %q", r.GetContainerId())
 	containerID := r.GetContainerId()
+	fs.forgetContainer(containerID)
 
 	go func() {
 		if err := fs.coordinator.stopVM(context.Background(), containerID); err != nil {
@@ -186,6 +349,14 @@ func (fs *FirecrackerService) RemoveContainer(ctx context.Context, r *criapi.Rem
 	}()
 
 	return fs.stockRuntimeClient.RemoveContainer(ctx, r)
+}
+
+func (fs *FirecrackerService) releaseFirecrackerVM() {
+	go func() {
+		if err := fs.fcwebvm.release(context.Background()); err != nil {
+			log.WithError(err).Error("failed to stop Firecracker VM")
+		}
+	}()
 }
 
 func (fs *FirecrackerService) insertVMConfig(podID string, vmConfig *VMConfig) {
@@ -213,6 +384,15 @@ func (fs *FirecrackerService) getVMConfig(podID string) (*VMConfig, error) {
 	}
 
 	return vmConfig, nil
+}
+
+// containerEnvGetter returns the value of an env var of the container, or ""
+// if it is unset.
+func containerEnvGetter(config *criapi.ContainerConfig) func(string) string {
+	return func(key string) string {
+		v, _ := getEnvVal(key, config)
+		return v
+	}
 }
 
 func getEnvVal(key string, config *criapi.ContainerConfig) (string, error) {

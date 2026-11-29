@@ -34,6 +34,24 @@ type funcInstance struct {
 	Logger          *log.Entry
 	SnapBooted      bool
 	StartVMResponse *ctriface.StartVMResponse
+
+	// Set when the instance is backed by a standalone Firecracker VM
+	firecrackerVM *firecrackerVM
+	// Set when the instance is backed by its pod's own Firecracker VM, which
+	// lives until StopPodSandbox rather than until RemoveContainer.
+	perPodVM bool
+}
+
+func newPodFuncInstance(vmID string) *funcInstance {
+	f := newFuncInstance(vmID, firecrackerPodGuestImage, "", false, nil)
+	f.perPodVM = true
+	return f
+}
+
+func newFirecrackerFuncInstance(vm *firecrackerVM) *funcInstance {
+	f := newFuncInstance("firecracker-vm/"+vm.spec.Tap, firecrackerGuestImage, "", false, nil)
+	f.firecrackerVM = vm
+	return f
 }
 
 func newFuncInstance(vmID, image, revision string, snapBooted bool, startVMResponse *ctriface.StartVMResponse) *funcInstance {
