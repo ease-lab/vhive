@@ -23,6 +23,7 @@
 package cloudlab
 
 import (
+	configs "github.com/vhive-serverless/vHive/scripts/configs"
 	setup "github.com/vhive-serverless/vHive/scripts/setup"
 	stargz "github.com/vhive-serverless/vHive/scripts/stargz"
 	utils "github.com/vhive-serverless/vHive/scripts/utils"
@@ -45,6 +46,12 @@ func SetupNode(sandbox string, useStargz string) error {
 	if sandbox != "stock-only" && sandbox != "firecracker" && useStargz == "use-stargz" {
 		utils.FatalPrintf("Invalid options! Stargz is only supported with stock-only or firecracker mode!\n")
 		return &utils.ShellError{Msg: "Invalid options: use-stargz", ExitCode: 1}
+	}
+
+	// The stargz setup replaces containerd's config and starts containerd itself
+	if configs.VHive.ContainerdService && useStargz == "use-stargz" {
+		utils.FatalPrintf("Invalid options! -containerd-service cannot be used with use-stargz, which starts containerd itself!\n")
+		return &utils.ShellError{Msg: "Invalid options: -containerd-service with use-stargz", ExitCode: 1}
 	}
 
 	// Turn off automatic update
@@ -100,6 +107,16 @@ func SetupNode(sandbox string, useStargz string) error {
 	if useStargz == "use-stargz" {
 		utils.InfoPrintf("Set up stargz\n")
 		if err := stargz.SetupStargz(sandbox); err != nil {
+			return err
+		}
+	}
+
+	// Start containerd as a systemd service last, once every step above has
+	// written its containerd config, so it survives a reboot
+	if configs.VHive.ContainerdService {
+		utils.WaitPrintf("Starting containerd as a systemd service")
+		if err := setup.EnableContainerdService(); err != nil {
+			utils.ErrorPrintf("Failed to start containerd as a systemd service!\n")
 			return err
 		}
 	}

@@ -79,7 +79,7 @@ Besides, when the current directory is a vHive repo or the `--vhive-repo-dir` op
 By default the setup_tool installs Knative, Istio, MetalLB and a local registry on top of Kubernetes. **To set up Kubernetes and its pod network (Calico) only**, provide the `--k8s-only` option, with `stock-only` containerd; it also skips building the Knative CLI on each node.
 
 Two more options let another tool drive the setup without a terminal:
-- `--containerd-service` makes `setup_node` install and start containerd as a systemd service, instead of leaving containerd to be started by hand, so it survives a reboot.
+- `--containerd-service` makes `setup_node` install and start containerd as a systemd service once the node is set up, instead of leaving containerd to be started by hand, so it survives a reboot. It cannot be combined with `use-stargz`, whose setup starts containerd itself.
 - `--init-only` makes `create_multinode_cluster` stop after `kubeadm init`, once `masterKey.yaml` holds the join command, instead of asking whether the workers have joined. Join the workers, then run `setup_master_node` to finish.
 
 ```bash

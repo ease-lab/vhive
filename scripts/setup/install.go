@@ -297,15 +297,6 @@ func InstallStock() error {
 		}
 	}
 
-	// Run containerd as a systemd service, so it survives a reboot
-	if configs.VHive.ContainerdService {
-		utils.WaitPrintf("Starting containerd as a systemd service")
-		if err := EnableContainerdService(); err != nil {
-			utils.ErrorPrintf("Failed to start containerd as a systemd service!\n")
-			return err
-		}
-	}
-
 	// Configure system network
 	utils.InfoPrintf("Configuring system network\n")
 	if err := ConfigSystemNetwork(); err != nil {
