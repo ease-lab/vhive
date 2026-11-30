@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v7
-    - uses: rojopolis/spellcheck-github-actions@0.63.0
+    - uses: rojopolis/spellcheck-github-actions@1.0.0
       name: Spellcheck
       with:
         config_path: configs/.spellcheck.yml
