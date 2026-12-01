@@ -173,6 +173,25 @@ func InstallKubernetes() error {
 	return nil
 }
 
+// EnableContainerdService installs containerd's own systemd unit for the
+// containerd InstallContainerd placed in /usr/local/bin, and starts it.
+func EnableContainerdService() error {
+	unitFilePath, err := utils.DownloadToTmpDir("%s", configs.System.ContainerdSystemdProfileDownloadUrl)
+	if !utils.CheckErrorWithMsg(err, "Failed to download the containerd systemd unit!\n") {
+		return err
+	}
+	_, err = utils.ExecShellCmd("sudo cp %s /lib/systemd/system/containerd.service && sudo systemctl daemon-reload && sudo systemctl enable --now containerd", unitFilePath)
+	if !utils.CheckErrorWithTagAndMsg(err, "Failed to enable the containerd service!\n") {
+		return err
+	}
+	_, err = utils.ExecShellCmd("systemctl is-active --quiet containerd")
+	if !utils.CheckErrorWithTagAndMsg(err, "The containerd service is not running!\n") {
+		return err
+	}
+	utils.SuccessPrintf("\n")
+	return nil
+}
+
 func InstallKnativeCLI() error {
 	// Clone Repo
 	utils.WaitPrintf("Cloning knative CLI repo")
@@ -269,11 +288,13 @@ func InstallStock() error {
 		return err
 	}
 
-	// Install knative CLI
-	utils.InfoPrintf("Installing Knative CLI\n")
-	if err := InstallKnativeCLI(); err != nil {
-		utils.ErrorPrintf("Failed to install Knative CLI!\n")
-		return err
+	// Install knative CLI, which a -k8s-only cluster does not use
+	if !configs.VHive.K8sOnly {
+		utils.InfoPrintf("Installing Knative CLI\n")
+		if err := InstallKnativeCLI(); err != nil {
+			utils.ErrorPrintf("Failed to install Knative CLI!\n")
+			return err
+		}
 	}
 
 	// Configure system network

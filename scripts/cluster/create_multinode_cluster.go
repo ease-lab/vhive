@@ -57,14 +57,23 @@ func CreateMultinodeCluster(stockContainerd string, useNFTables bool) error {
 		return err
 	}
 
-	if err := WaitForWorkerNodes(); err != nil {
-		return err
+	// With -init-only the caller joins the workers and then runs
+	// setup_master_node, so nothing waits for an answer on the terminal.
+	if !configs.VHive.InitOnly {
+		if err := WaitForWorkerNodes(); err != nil {
+			return err
+		}
 	}
 
 	if configs.System.LogVerbosity != 0 {
 		if err := IncreaseLogSizePerContainer(); err != nil {
 			return err
 		}
+	}
+
+	if configs.VHive.InitOnly {
+		utils.InfoPrintf("Join the workers with the command in masterKey.yaml, then run setup_master_node\n")
+		return nil
 	}
 
 	// Set up master node

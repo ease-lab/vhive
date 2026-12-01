@@ -55,6 +55,9 @@ func main() {
 	setupFlags.StringVar(&configs.VHive.VHiveRepoUrl, "vhive-repo-url", configs.VHive.VHiveRepoUrl, "vHive repo url (valid only when using online repo)")
 	setupFlags.BoolVar(&configs.VHive.ForceRemote, "force-remote", configs.VHive.ForceRemote, "Force scripts to use the online repo")
 	setupFlags.BoolVar(&useNFTables, "nftables", false, "Use nftables for networking (default: iptables, use --nftables for nftables)")
+	setupFlags.BoolVar(&configs.VHive.K8sOnly, "k8s-only", false, "Set up Kubernetes and its pod network only, without Knative, Istio, MetalLB, the local registry and the Knative CLI (stock-only)")
+	setupFlags.BoolVar(&configs.VHive.InitOnly, "init-only", false, "create_multinode_cluster: stop after kubeadm init; join the workers, then run setup_master_node")
+	setupFlags.BoolVar(&configs.VHive.ContainerdService, "containerd-service", false, "setup_node: install and start containerd as a systemd service")
 	setupFlags.BoolVar(&help, "help", false, "Show help")
 	setupFlags.BoolVar(&help, "h", false, "Show help")
 
@@ -142,6 +145,22 @@ func main() {
 		os.Exit(1)
 	}
 	utils.SuccessPrintf("\n")
+
+	// The serverless stack is what the firecracker and gvisor modes are for.
+	if configs.VHive.K8sOnly {
+		switch subCmd {
+		case "create_multinode_cluster", "create_one_node_cluster", "prepare_one_node_cluster", "setup_master_node", "setup_node":
+			if setupFlags.NArg() >= 2 && setupFlags.Args()[1] != "stock-only" {
+				utils.FatalPrintf("-k8s-only supports stock-only only, not %s!\n", setupFlags.Args()[1])
+				utils.CleanEnvironment()
+				os.Exit(1)
+			}
+		case "start_onenode_vhive_cluster":
+			utils.FatalPrintf("-k8s-only cannot start a vHive cluster!\n")
+			utils.CleanEnvironment()
+			os.Exit(1)
+		}
+	}
 
 	// Execute corresponding scripts
 	switch subCmd {
