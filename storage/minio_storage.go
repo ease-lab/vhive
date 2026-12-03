@@ -24,6 +24,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 
@@ -125,6 +126,40 @@ func (m *MinioStorage) DownloadObject(objectKey string) ([]byte, error) {
 	// 	return nil, errors.Wrapf(err, "reading object %s", objectKey)
 	// }
 	return data, nil
+}
+
+// OpenObjectRange opens one byte range without buffering it.  MinIO performs
+// the request as the returned reader is consumed, so a Zstandard decoder can
+// start producing output before the entire range has arrived.
+func (m *MinioStorage) OpenObjectRange(ctx context.Context, objectKey string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("object %s range has negative offset %d", objectKey, offset)
+	}
+	if length <= 0 {
+		return nil, fmt.Errorf("object %s range has non-positive length %d", objectKey, length)
+	}
+	end := offset + length - 1
+	if end < offset {
+		return nil, fmt.Errorf("object %s range overflows: offset=%d length=%d", objectKey, offset, length)
+	}
+
+	opts := minio.GetObjectOptions{}
+	if err := opts.SetRange(offset, end); err != nil {
+		return nil, errors.Wrapf(err, "set object %s range [%d,%d]", objectKey, offset, end)
+	}
+	obj, err := m.client.GetObject(ctx, m.bucketName, objectKey, opts)
+	if err != nil {
+		return nil, errors.Wrapf(err, "open object %s range [%d,%d]", objectKey, offset, end)
+	}
+	return obj, nil
+}
+
+func (m *MinioStorage) OpenObject(ctx context.Context, objectKey string) (io.ReadCloser, error) {
+	obj, err := m.client.GetObject(ctx, m.bucketName, objectKey, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
 }
 
 func (m *MinioStorage) Exists(objectKey string) (bool, error) {

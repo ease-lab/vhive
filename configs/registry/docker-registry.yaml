@@ -18,7 +18,7 @@ spec:
       terminationGracePeriodSeconds: 10
       containers:
       - name: registry
-        image: registry:2.6.2
+        image: registry:2.8.3
         volumeMounts:
         - name: repo-vol
           mountPath: "/var/lib/registry"

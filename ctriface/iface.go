@@ -24,6 +24,7 @@ package ctriface
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1109,7 +1110,7 @@ func (o *Orchestrator) LoadSnapshot(ctx context.Context, snap *snapshotting.Snap
 			go func() {
 				defer prepareWG.Done()
 				start := time.Now()
-				wsPages, wsPagesRelease, wsPagesErr = o.snapshotManager.GetWorkingSetPagesManaged(snap)
+				wsPages, wsPagesRelease, wsPagesErr = o.snapshotManager.GetWorkingSetPagesManagedContext(ctx, snap)
 				wsPagesDur = time.Since(start)
 			}()
 
@@ -1118,9 +1119,9 @@ func (o *Orchestrator) LoadSnapshot(ctx context.Context, snap *snapshotting.Snap
 				go func() {
 					defer prepareWG.Done()
 					start := time.Now()
-					wsContentSources, wsSourcesRelease, wsSourcesErr = o.snapshotManager.GetWorkingSetContentSourcesManaged(snap)
-					if wsContentSources == nil {
-						wsContent, wsContentRelease, wsContentCompSize, wsContentIsComp, wsContentErr = o.snapshotManager.GetWorkingSetContentManaged(snap)
+					wsContentSources, wsSourcesRelease, wsSourcesErr = o.snapshotManager.GetWorkingSetContentSourcesManagedContext(ctx, snap)
+					if wsContentSources == nil && wsSourcesErr == nil {
+						wsContent, wsContentRelease, wsContentCompSize, wsContentIsComp, wsContentErr = o.snapshotManager.GetWorkingSetContentManagedContext(ctx, snap)
 					}
 					wsSourcesDur = time.Since(start)
 				}()
@@ -1134,8 +1135,18 @@ func (o *Orchestrator) LoadSnapshot(ctx context.Context, snap *snapshotting.Snap
 			loadSnapshotMetric.MetricMap[metrics.GetWorkingSetPages] = metrics.ToUS(wsPagesDur)
 		}
 
-		if memErr != nil {
-			return nil, nil, errors.Wrapf(memErr, "loading memory content for UFFD")
+		prepareErr := errors.Wrap(memErr, "loading memory content for UFFD")
+		if fetchWSCoalescing && o.snapshotManager.RequiresCompressedWorkingSet(snap) {
+			wsErr := stderrors.Join(wsPagesErr, wsSourcesErr, wsContentErr)
+			prepareErr = stderrors.Join(prepareErr, errors.Wrap(wsErr, "loading required compressed working set"))
+		}
+		if prepareErr != nil {
+			for _, release := range []func(){memRelease, wsPagesRelease, wsSourcesRelease, wsContentRelease} {
+				if release != nil {
+					release()
+				}
+			}
+			return nil, nil, prepareErr
 		}
 
 		releaseAll := func() {

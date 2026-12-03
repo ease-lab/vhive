@@ -25,6 +25,8 @@ package ctriface
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/vhive-serverless/vhive/snapshotting"
 )
 
 // OrchestratorOption Options to pass to Orchestrator
@@ -170,6 +172,13 @@ func WithMinioAddr(minioAddr string) OrchestratorOption {
 	}
 }
 
+// WithSnapshotsBucket selects the bucket used for remote snapshots.
+func WithSnapshotsBucket(bucket string) OrchestratorOption {
+	return func(o *Orchestrator) {
+		o.snapshotsBucket = bucket
+	}
+}
+
 // WithMinioAccessKey Sets the MinIO access key
 // Used in conjunction with the secret key for authentication with the MinIO server
 func WithMinioAccessKey(minioAccessKey string) OrchestratorOption {
@@ -216,9 +225,9 @@ func WithWSRecording(isWSRecording bool) OrchestratorOption {
 	}
 }
 
-func WithWSCompression(isWSCompression bool) OrchestratorOption {
+func WithCompression(config snapshotting.CompressionConfig) OrchestratorOption {
 	return func(o *Orchestrator) {
-		o.isWSCompression = isWSCompression
+		o.compression = config
 	}
 }
 

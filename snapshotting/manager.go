@@ -28,6 +28,7 @@ import (
 	"compress/gzip"
 	"container/heap"
 	"container/list"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
@@ -50,22 +51,53 @@ import (
 
 	// "math/rand"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/pkg/errors"
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/vhive-serverless/vhive/snapshotting/zstdstreams"
 	"github.com/vhive-serverless/vhive/storage"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	chunkPrefix     = "_chunks"
+	chunkZstdPrefix = "_chunks_zstd_v1"
 	wsSharedPrefix  = "ws_shared"
 	wsBaseRootfsKey = "base_rootfs"
 	chunkAliasFile  = "chunk_aliases.json"
 	K               = 3   // TODO: tune
 	deleteBatchSize = 150 // TODO: tune
 )
+
+const (
+	SecurityModeNone = "none"
+	// SecurityModeFullDedup uses content-only keys across revisions.
+	SecurityModeFullDedup      = "full-dedup"
+	SecurityModePartial        = "partial"
+	SecurityModeNoImageSharing = "no-image-sharing"
+	SecurityModeFull           = "full"
+	CompressionCodecNone       = "none"
+	CompressionCodecZstd       = "zstd"
+	DefaultZstdLevel           = 3
+	DefaultZstdFetchers        = zstdstreams.MaxStreams
+
+	SecurityModes = "none, full-dedup, partial, no-image-sharing, full"
+)
+
+func NormalizeSecurityMode(mode string) string {
+	return strings.ToLower(strings.TrimSpace(mode))
+}
+
+func IsValidSecurityMode(mode string) bool {
+	switch NormalizeSecurityMode(mode) {
+	case SecurityModeNone, SecurityModeFullDedup, SecurityModePartial, SecurityModeNoImageSharing, SecurityModeFull:
+		return true
+	default:
+		return false
+	}
+}
 
 var imageChunks = map[string]map[[16]byte]bool{}
 var rootfsChunks = map[[16]byte]bool{}
@@ -86,6 +118,27 @@ type WorkingSetContentSources struct {
 	Private    WorkingSetContentSource
 }
 
+// CompressionConfig controls the physical representation only.  Provenance
+// hashes and recipes always continue to identify uncompressed bytes.
+type CompressionConfig struct {
+	WorkingSet bool
+	Chunks     bool
+	Codec      string
+	Level      int
+	FrameSize  int64
+	Fetchers   int
+	WSLayout   string
+}
+
+func DefaultCompressionConfig() CompressionConfig {
+	return CompressionConfig{
+		Codec:    CompressionCodecNone,
+		Level:    DefaultZstdLevel,
+		Fetchers: DefaultZstdFetchers,
+		WSLayout: zstdstreams.Layout,
+	}
+}
+
 func combineReleaseFuncs(releaseFuncs ...func()) func() {
 	filtered := make([]func(), 0, len(releaseFuncs))
 	for _, releaseFn := range releaseFuncs {
@@ -103,19 +156,6 @@ func combineReleaseFuncs(releaseFuncs ...func()) func() {
 			releaseFn()
 		}
 	}
-}
-
-func compressWorkingSetContent(content []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	writer := gzip.NewWriter(&buf)
-	if _, err := writer.Write(content); err != nil {
-		_ = writer.Close()
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }
 
 func decompressWorkingSetContentIfNeeded(content []byte) ([]byte, bool, error) {
@@ -150,10 +190,6 @@ func (mgr *SnapshotManager) GetCleanChunks() bool {
 
 func (mgr *SnapshotManager) GetChunkSize() uint64 {
 	return mgr.chunkSize
-}
-
-func (mgr *SnapshotManager) SetWorkingSetCompression(enabled bool) {
-	mgr.wsCompression = enabled
 }
 
 type ChunkEntry struct {
@@ -783,26 +819,33 @@ type SnapshotManager struct {
 	sync.Mutex
 	// Stored snapshots (identified by the function instance revision, which is provided by the `K_REVISION` environment
 	// variable of knative).
-	snapshots     map[string]*Snapshot
-	baseFolder    string
-	chunking      bool
-	chunkRegistry *ChunkRegistry
-	wsRegistry    *WorkingSetRegistry
-	lazy          bool
-	wsPulling     bool
-	optimizeWS    bool
-	wsRecording   bool
-	wsCompression bool
-	chunkSize     uint64
-	cacheSize     uint64
-	securityMode  string
-	threads       int
-	encryption    bool
-	cleanChunks   bool
-	wsBaseCache   *WorkingSetContentSource
-	wsImageCache  sync.Map // image name -> *WorkingSetContentSource
-	wsWarnOnce    sync.Once
-	wsPersistLock sync.Map // image name -> *sync.Mutex
+	snapshots        map[string]*Snapshot
+	baseFolder       string
+	chunking         bool
+	chunkRegistry    *ChunkRegistry
+	wsRegistry       *WorkingSetRegistry
+	lazy             bool
+	wsPulling        bool
+	optimizeWS       bool
+	wsRecording      bool
+	chunkSize        uint64
+	cacheSize        uint64
+	securityMode     string
+	threads          int
+	encryption       bool
+	cleanChunks      bool
+	compression      CompressionConfig
+	wsBaseCache      *WorkingSetContentSource
+	wsImageCache     sync.Map // image name -> *WorkingSetContentSource
+	wsWarnOnce       sync.Once
+	wsPersistLock    sync.Map // image name -> *sync.Mutex
+	chunkEncoderPool sync.Pool
+	chunkDecoderPool sync.Pool
+	conversionLocks  [256]sync.Mutex
+	wsStreamEpoch    sync.Map // revision -> *atomic.Uint64; invalidates asynchronous cache publications
+	wsStreamPublish  sync.Map // revision -> *sync.Mutex; serializes final cache publication
+	wsStreamWrites   sync.WaitGroup
+	wsStreamPending  atomic.Int64
 
 	// Used to store remote snapshots
 	storage storage.ObjectStorage
@@ -859,7 +902,7 @@ func readTarChunkHashes(tarFilePath string, chunkSize uint64) (map[[16]byte]bool
 }
 
 func NewSnapshotManager(baseFolder string, store storage.ObjectStorage, chunking, skipCleanup, lazy, wsPulling, optimizeWS, wsRecording bool,
-	chunkSize uint64, cacheSize uint64, securityMode string, threads int, encryption, cleanChunks bool) *SnapshotManager {
+	chunkSize uint64, cacheSize uint64, securityMode string, threads int, encryption, cleanChunks bool, cacheHTTPAddress ...string) *SnapshotManager {
 	manager := &SnapshotManager{
 		snapshots:     make(map[string]*Snapshot),
 		baseFolder:    baseFolder,
@@ -872,11 +915,12 @@ func NewSnapshotManager(baseFolder string, store storage.ObjectStorage, chunking
 		wsRecording:   wsRecording,
 		lazy:          lazy,
 		cacheSize:     cacheSize,
-		securityMode:  strings.ToLower(securityMode),
+		securityMode:  NormalizeSecurityMode(securityMode),
 		threads:       threads,
 		encryption:    encryption,
 		cleanChunks:   cleanChunks,
 		chunkAliases:  make(map[string]string),
+		compression:   DefaultCompressionConfig(),
 	}
 	manager.chunkRegistry = NewChunkRegistry(manager, K)
 	manager.wsRegistry = NewWorkingSetRegistry(manager, K)
@@ -887,7 +931,7 @@ func NewSnapshotManager(baseFolder string, store storage.ObjectStorage, chunking
 	}
 	_ = os.MkdirAll(manager.baseFolder, os.ModePerm)
 	if chunking {
-		_ = os.MkdirAll(filepath.Join(manager.baseFolder, chunkPrefix), os.ModePerm)
+		_ = os.MkdirAll(filepath.Join(manager.baseFolder, manager.activeChunkPrefix()), os.ModePerm)
 	}
 	if skipCleanup {
 		_ = manager.RecoverSnapshots()
@@ -897,12 +941,18 @@ func NewSnapshotManager(baseFolder string, store storage.ObjectStorage, chunking
 		log.Warnf("failed to refresh remote chunk alias map: %v", err)
 	}
 
-	manager.startWorkingSetCacheServer()
+	cacheEndpoint := ":8081"
+	if len(cacheHTTPAddress) > 0 {
+		cacheEndpoint = cacheHTTPAddress[0]
+	}
+	if cacheEndpoint != "" {
+		manager.startWorkingSetCacheServer(cacheEndpoint)
+	}
 
 	manager.initWg.Add(1)
 	go func() {
 		defer manager.initWg.Done()
-		if !chunking || securityMode != "partial" {
+		if !chunking || !manager.usesProvenanceClassification() {
 			return
 		}
 
@@ -928,7 +978,141 @@ func NewSnapshotManager(baseFolder string, store storage.ObjectStorage, chunking
 	return manager
 }
 
-func (mgr *SnapshotManager) startWorkingSetCacheServer() {
+// ConfigureCompression must be called before snapshots are processed.  The
+// default keeps the historical raw layout untouched.
+func (mgr *SnapshotManager) ConfigureCompression(config CompressionConfig) error {
+	config.Codec = strings.ToLower(strings.TrimSpace(config.Codec))
+	if !config.WorkingSet && !config.Chunks {
+		config.Codec = CompressionCodecNone
+	}
+	if config.Codec == "" {
+		config.Codec = CompressionCodecNone
+	}
+	if config.Codec != CompressionCodecNone && config.Codec != CompressionCodecZstd {
+		return fmt.Errorf("unsupported compression codec %q", config.Codec)
+	}
+	if (config.WorkingSet || config.Chunks) && config.Codec != CompressionCodecZstd {
+		return fmt.Errorf("enabled compression requires codec %q", CompressionCodecZstd)
+	}
+	if config.WorkingSet {
+		if !mgr.optimizeWS || mgr.chunkSize != 4096 {
+			return fmt.Errorf("compressed working sets require coalescing and 4096-byte chunks")
+		}
+		if config.WSLayout == "" {
+			config.WSLayout = zstdstreams.Layout
+		}
+		if config.Fetchers == 0 {
+			config.Fetchers = DefaultZstdFetchers
+		}
+		if config.WSLayout != zstdstreams.Layout || config.Fetchers != zstdstreams.MaxStreams || config.FrameSize != 0 {
+			return fmt.Errorf("compressed WS requires layout=%s, fetchers=8 and no frame-size parameter", zstdstreams.Layout)
+		}
+	}
+	if config.Chunks && !mgr.chunking {
+		return fmt.Errorf("chunk compression requires chunking")
+	}
+	if (config.WorkingSet || config.Chunks) && mgr.encryption {
+		return fmt.Errorf("zstd compression with snapshot encryption is not implemented")
+	}
+	if config.Chunks {
+		encoder, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(config.Level)),
+			zstd.WithEncoderCRC(true),
+			zstd.WithEncoderConcurrency(1),
+		)
+		if err != nil {
+			return fmt.Errorf("invalid zstd chunk encoder configuration: %w", err)
+		}
+		encoder.Close()
+	}
+	mgr.compression = config
+	mgr.chunkEncoderPool = sync.Pool{}
+	mgr.chunkDecoderPool = sync.Pool{}
+	if mgr.chunking {
+		if err := os.MkdirAll(filepath.Join(mgr.baseFolder, mgr.activeChunkPrefix()), os.ModePerm); err != nil {
+			return fmt.Errorf("create active chunk cache directory: %w", err)
+		}
+		if config.Chunks {
+			mgr.chunkRegistry = NewChunkRegistry(mgr, K)
+			if err := mgr.recoverChunkCache(); err != nil {
+				return fmt.Errorf("recover compressed chunk cache: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func (mgr *SnapshotManager) compressedChunkPrefix() string {
+	return fmt.Sprintf("%s_l%d", chunkZstdPrefix, mgr.compression.Level)
+}
+
+func (mgr *SnapshotManager) activeChunkPrefix() string {
+	if mgr.compression.Chunks {
+		return mgr.compressedChunkPrefix()
+	}
+	return chunkPrefix
+}
+
+func isChunkNamespace(name string) bool {
+	return name == chunkPrefix || strings.HasPrefix(name, chunkZstdPrefix+"_")
+}
+
+func (mgr *SnapshotManager) encodeChunkRepresentation(raw []byte) ([]byte, error) {
+	if !mgr.compression.Chunks {
+		return raw, nil
+	}
+	var encoder *zstd.Encoder
+	if pooled := mgr.chunkEncoderPool.Get(); pooled != nil {
+		encoder = pooled.(*zstd.Encoder)
+	} else {
+		var err error
+		encoder, err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(mgr.compression.Level)),
+			zstd.WithEncoderCRC(true),
+			zstd.WithEncoderConcurrency(1),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("create zstd chunk encoder: %w", err)
+		}
+	}
+	defer mgr.chunkEncoderPool.Put(encoder)
+	return encoder.EncodeAll(raw, nil), nil
+}
+
+func (mgr *SnapshotManager) decodeChunkRepresentation(stored []byte) ([]byte, error) {
+	if !mgr.compression.Chunks {
+		return stored, nil
+	}
+	var decoder *zstd.Decoder
+	if pooled := mgr.chunkDecoderPool.Get(); pooled != nil {
+		decoder = pooled.(*zstd.Decoder)
+	} else {
+		var err error
+		decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("create zstd chunk decoder: %w", err)
+		}
+	}
+	defer mgr.chunkDecoderPool.Put(decoder)
+	raw, err := decoder.DecodeAll(stored, nil)
+	if err != nil {
+		return nil, fmt.Errorf("decode zstd chunk: %w", err)
+	}
+	if len(raw) == 0 || uint64(len(raw)) > mgr.chunkSize {
+		return nil, fmt.Errorf("decoded zstd chunk size %d is outside (0,%d]", len(raw), mgr.chunkSize)
+	}
+	return raw, nil
+}
+
+func workingSetZstdPayloadPath(rawPath string) string {
+	return rawPath + zstdstreams.PayloadSuffix
+}
+
+func workingSetZstdManifestPath(rawPath string) string {
+	return rawPath + zstdstreams.ManifestSuffix
+}
+
+func (mgr *SnapshotManager) startWorkingSetCacheServer(endpoint string) {
 	wsCacheHTTPServerOnce.Do(func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/cached-working-sets", func(w http.ResponseWriter, r *http.Request) {
@@ -951,7 +1135,7 @@ func (mgr *SnapshotManager) startWorkingSetCacheServer() {
 		})
 
 		go func() {
-			if err := http.ListenAndServe(":8081", mux); err != nil {
+			if err := http.ListenAndServe(endpoint, mux); err != nil {
 				log.WithError(err).Warn("working-set cache HTTP server stopped")
 			}
 		}()
@@ -971,7 +1155,7 @@ func (mgr *SnapshotManager) ListCachedWorkingSetRevisions() ([]string, error) {
 		}
 
 		revision := entry.Name()
-		if revision == chunkPrefix || revision == wsSharedPrefix {
+		if isChunkNamespace(revision) || revision == wsSharedPrefix {
 			continue
 		}
 
@@ -986,14 +1170,10 @@ func (mgr *SnapshotManager) ListCachedWorkingSetRevisions() ([]string, error) {
 }
 
 func hasCachedWorkingSetOnDisk(revisionDir string) bool {
-	workingSetFiles := []string{
-		"working_set_pages",
-		"working_set_pages_content",
-		"working_set_pages_content_private",
-		"working_set_pages_index_private",
-	}
-
-	for _, file := range workingSetFiles {
+	for _, file := range workingSetCacheFileNames() {
+		if !hasCommittedStreamCompanion(revisionDir, file) {
+			continue
+		}
 		path := filepath.Join(revisionDir, file)
 		if stat, err := os.Stat(path); err == nil && stat.Size() > 0 {
 			return true
@@ -1128,7 +1308,7 @@ func (mgr *SnapshotManager) RecoverSnapshots() error {
 		}
 
 		// Skip the chunks directory
-		if entry.Name() == chunkPrefix || entry.Name() == wsSharedPrefix {
+		if isChunkNamespace(entry.Name()) || entry.Name() == wsSharedPrefix {
 			continue
 		}
 
@@ -1159,22 +1339,37 @@ func (mgr *SnapshotManager) RecoverSnapshots() error {
 		logger.Infof("Recovered snapshot for revision %s", revision)
 	}
 
-	prefixes, err := os.ReadDir(mgr.baseFolder + "/" + chunkPrefix)
+	if err := mgr.recoverChunkCache(); err != nil {
+		return err
+	}
+
+	logger.Infof("Recovered %d snapshot(s), %d chunks, %d working-set cache chunks", len(mgr.snapshots), mgr.chunkRegistry.GetLength(), mgr.wsRegistry.GetTotalSizeInChunks())
+	return nil
+}
+
+func (mgr *SnapshotManager) recoverChunkCache() error {
+	chunkRoot := filepath.Join(mgr.baseFolder, mgr.activeChunkPrefix())
+	prefixes, err := os.ReadDir(chunkRoot)
 	if err != nil {
-		logger.Infof("Recovered %d snapshot(s) with no chunks", len(mgr.snapshots))
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	for _, prefix := range prefixes {
-		chunks, err := os.ReadDir(mgr.baseFolder + "/" + chunkPrefix + "/" + prefix.Name())
+		if !prefix.IsDir() {
+			continue
+		}
+		chunks, err := os.ReadDir(filepath.Join(chunkRoot, prefix.Name()))
 		if err != nil {
 			return err
 		}
 		for _, chunk := range chunks {
-			mgr.chunkRegistry.AddAccess(chunk.Name())
+			if !chunk.IsDir() {
+				_ = mgr.chunkRegistry.AddAccess(chunk.Name())
+			}
 		}
 	}
-
-	logger.Infof("Recovered %d snapshot(s), %d chunks, %d working-set cache chunks", len(mgr.snapshots), mgr.chunkRegistry.GetLength(), mgr.wsRegistry.GetTotalSizeInChunks())
 	return nil
 }
 
@@ -1258,6 +1453,9 @@ func (mgr *SnapshotManager) DeleteSnapshot(revision string) error {
 		return errors.New(fmt.Sprintf("Delete: Snapshot for revision %s does not exist", revision))
 	}
 
+	mgr.wsRegistry.deletionLock.Lock()
+	defer mgr.wsRegistry.deletionLock.Unlock()
+	mgr.streamEpoch(revision).Add(1)
 	_ = snap.Cleanup()
 	mgr.wsRegistry.UnregisterWorkingSet(revision)
 
@@ -1458,22 +1656,14 @@ func (mgr *SnapshotManager) UploadWorkingSet(revision string) error {
 			return errors.Wrapf(err, "reading working set CSV")
 		}
 
-		if mgr.securityMode == "full" {
+		if mgr.securityMode == SecurityModeFull {
 			contentPath := snap.GetWSContentFilePath()
 			contentFile, err := os.Create(contentPath)
 			if err != nil {
 				return errors.Wrapf(err, "creating monolithic working set content file")
 			}
-			defer contentFile.Close()
 
-			var (
-				contentWriter io.Writer = contentFile
-				gzipWriter    *gzip.Writer
-			)
-			if mgr.wsCompression {
-				gzipWriter = gzip.NewWriter(contentFile)
-				contentWriter = gzipWriter
-			}
+			defer contentFile.Close()
 
 			page := make([]byte, 4096)
 			for i := 1; i < len(records); i++ {
@@ -1515,19 +1705,21 @@ func (mgr *SnapshotManager) UploadWorkingSet(revision string) error {
 					}
 				}
 
-				if _, err := contentWriter.Write(page); err != nil {
+				if _, err := contentFile.Write(page); err != nil {
+					_ = contentFile.Close()
 					return errors.Wrapf(err, "writing page to monolithic working set content file")
 				}
 			}
 
-			if gzipWriter != nil {
-				if err := gzipWriter.Close(); err != nil {
-					return errors.Wrapf(err, "closing monolithic working set content compressor")
-				}
+			if err := contentFile.Close(); err != nil {
+				return errors.Wrapf(err, "closing monolithic working set content file")
 			}
-
-			if err := mgr.uploadFile(revision, contentPath); err != nil {
-				return errors.Wrapf(err, "uploading monolithic working set content file")
+			content, err := os.ReadFile(contentPath)
+			if err != nil {
+				return errors.Wrapf(err, "reading monolithic working set content file")
+			}
+			if err := mgr.persistWorkingSetContent(revision, contentPath, content); err != nil {
+				return errors.Wrapf(err, "persisting monolithic working set content file")
 			}
 			_ = mgr.wsRegistry.AddAccess(revision)
 
@@ -1612,7 +1804,7 @@ func (mgr *SnapshotManager) UploadWorkingSet(revision string) error {
 
 			if mgr.isBaseRootfsChunk(hash) {
 				appendSharedPage(baseBuild, hash, pageCopy)
-			} else if mgr.isImageChunk(hash, imageName) {
+			} else if mgr.sharesImagePages() && mgr.isImageChunk(hash, imageName) {
 				appendSharedPage(imageBuild, hash, pageCopy)
 			} else {
 				appendPage(privateBuild, pfn, pageCopy)
@@ -1623,21 +1815,11 @@ func (mgr *SnapshotManager) UploadWorkingSet(revision string) error {
 		if err != nil {
 			return errors.Wrapf(err, "building private working set index")
 		}
-		privateContentToWrite := privateBuild.content
-		if mgr.wsCompression {
-			privateContentToWrite, err = compressWorkingSetContent(privateBuild.content)
-			if err != nil {
-				return errors.Wrapf(err, "compressing private working set content file")
-			}
-		}
-		if err := os.WriteFile(snap.GetWSPrivateContentFilePath(), privateContentToWrite, 0644); err != nil {
-			return errors.Wrapf(err, "writing private working set content file")
-		}
 		if err := os.WriteFile(snap.GetWSPrivateIndexFilePath(), privateIndex, 0644); err != nil {
 			return errors.Wrapf(err, "writing private working set index file")
 		}
-		if err := mgr.uploadFile(revision, snap.GetWSPrivateContentFilePath()); err != nil {
-			return errors.Wrapf(err, "uploading private working set content file")
+		if err := mgr.persistWorkingSetContent(revision, snap.GetWSPrivateContentFilePath(), privateBuild.content); err != nil {
+			return errors.Wrapf(err, "persisting private working set content file")
 		}
 		if err := mgr.uploadFile(revision, snap.GetWSPrivateIndexFilePath()); err != nil {
 			return errors.Wrapf(err, "uploading private working set index file")
@@ -1654,7 +1836,7 @@ func (mgr *SnapshotManager) UploadWorkingSet(revision string) error {
 			}
 		}
 
-		if len(imageBuild.hashes) > 0 && imageName != "" {
+		if mgr.sharesImagePages() && len(imageBuild.hashes) > 0 && imageName != "" {
 			imageIndex, idxErr := buildWSHashIndexCSV(imageBuild.hashes)
 			if idxErr != nil {
 				return errors.Wrapf(idxErr, "building image working set index")
@@ -1666,6 +1848,22 @@ func (mgr *SnapshotManager) UploadWorkingSet(revision string) error {
 	}
 
 	return nil
+}
+
+// persistWorkingSetContent writes either the historical raw representation or
+// an eight-stream Zstandard representation.  For Zstandard, the
+// payload is uploaded first and the validated manifest last as the commit
+// marker; a restore configured for compression never silently falls back to a
+// raw object.
+func (mgr *SnapshotManager) persistWorkingSetContent(revision, rawPath string, content []byte) error {
+	if !mgr.compression.WorkingSet {
+		if err := os.WriteFile(rawPath, content, 0644); err != nil {
+			return err
+		}
+		return mgr.uploadFile(revision, rawPath)
+	}
+
+	return mgr.persistWorkingSetStreams(revision, rawPath, content)
 }
 
 func normalizeImageName(imageName string) string {
@@ -1734,6 +1932,14 @@ func (mgr *SnapshotManager) isBaseRootfsChunk(hash [16]byte) bool {
 		return true
 	}
 	return false
+}
+
+func (mgr *SnapshotManager) usesProvenanceClassification() bool {
+	return mgr.securityMode == SecurityModePartial || mgr.securityMode == SecurityModeNoImageSharing
+}
+
+func (mgr *SnapshotManager) sharesImagePages() bool {
+	return mgr.securityMode == SecurityModePartial || mgr.securityMode == SecurityModeNone
 }
 
 func (mgr *SnapshotManager) isImageChunk(hash [16]byte, imageName string) bool {
@@ -1943,10 +2149,7 @@ func isHashSensitiveChunk(hash [16]byte, image string) bool {
 
 func (mgr *SnapshotManager) DeriveChunkHash(chunk []byte, revision, image string) [16]byte {
 	hash := md5.Sum(chunk)
-	if mgr.securityMode == "full" {
-		return md5.Sum(append(hash[:], []byte(revision)...))
-	}
-	if mgr.securityMode == "partial" && isHashSensitiveChunk(hash, image) {
+	if mgr.IsChunkSensitive(hash, image) {
 		return md5.Sum(append(hash[:], []byte(revision)...))
 	}
 	return hash
@@ -1967,7 +2170,7 @@ func (mgr *SnapshotManager) uploadMemFile(snap *Snapshot) error {
 	}
 	defer file.Close()
 
-	recipe, chunkIndex, err := mgr.uploadChunkedMemoryContent(file, snap.id, snap.Image)
+	recipe, chunkIndex, err := mgr.uploadChunkedMemoryContent(file, snap.id, snap.Image, true)
 	if err != nil {
 		return err
 	}
@@ -2008,7 +2211,7 @@ func (mgr *SnapshotManager) uploadMemFile(snap *Snapshot) error {
 	return nil
 }
 
-func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revision, image string) ([]byte, int, error) {
+func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revision, image string, cacheLocally bool) ([]byte, int, error) {
 	if mgr.chunkSize == 0 {
 		return nil, 0, errors.New("chunkSize must be greater than 0")
 	}
@@ -2025,44 +2228,39 @@ func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revisio
 	}
 
 	jobs := make(chan chunkJob, 128)
-	errCh := make(chan error, 128)
 	var wg sync.WaitGroup
+	var firstErr error
+	var firstErrOnce sync.Once
+	recordErr := func(err error) {
+		firstErrOnce.Do(func() {
+			firstErr = err
+		})
+	}
 
 	for w := 0; w < workerCount; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				lockI, _ := mgr.chunkRegistry.chunkLocks.LoadOrStore(job.storeHash, &sync.Mutex{})
-				lock := lockI.(*sync.Mutex)
+				stripe, _ := strconv.ParseUint(job.storeHash[:2], 16, 8)
+				lock := &mgr.conversionLocks[stripe]
+				if cacheLocally {
+					lockI, _ := mgr.chunkRegistry.chunkLocks.LoadOrStore(job.storeHash, &sync.Mutex{})
+					lock = lockI.(*sync.Mutex)
+				}
 				lock.Lock()
 
-				if mgr.chunkRegistry.ChunkExists(job.storeHash) {
+				if cacheLocally && mgr.chunkRegistry.ChunkExists(job.storeHash) {
 					lock.Unlock()
 					continue
 				}
 
-				if found, existsErr := mgr.storage.Exists(mgr.getObjectKey(chunkPrefix, job.storeHash)); existsErr == nil && found {
-					_ = mgr.chunkRegistry.AddAccess(job.storeHash)
+				activePrefix := mgr.activeChunkPrefix()
+				if found, existsErr := mgr.storage.Exists(mgr.getObjectKey(activePrefix, job.storeHash)); existsErr == nil && found {
 					lock.Unlock()
 					continue
 				} else if existsErr != nil {
-					errCh <- fmt.Errorf("checking chunk existence %s: %w", job.storeHash, existsErr)
-					lock.Unlock()
-					continue
-				}
-
-				chunkFilePath := mgr.GetChunkFilePath(job.storeHash)
-				dir := filepath.Dir(chunkFilePath)
-				if mkErr := os.MkdirAll(dir, os.ModePerm); mkErr != nil {
-					errCh <- fmt.Errorf("creating chunk dir %s: %w", dir, mkErr)
-					lock.Unlock()
-					continue
-				}
-
-				chunkFile, createErr := os.Create(chunkFilePath)
-				if createErr != nil {
-					errCh <- fmt.Errorf("creating chunk %s: %w", chunkFilePath, createErr)
+					recordErr(fmt.Errorf("checking chunk existence %s: %w", job.storeHash, existsErr))
 					lock.Unlock()
 					continue
 				}
@@ -2071,24 +2269,53 @@ func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revisio
 				if mgr.encryption {
 					encryptedData := make([]byte, len(job.data))
 					if _, encErr := EncryptData(job.data, encryptedData, EncryptionKey[:16]); encErr != nil {
-						chunkFile.Close()
-						errCh <- fmt.Errorf("encrypting chunk %s: %w", job.storeHash, encErr)
+						recordErr(fmt.Errorf("encrypting chunk %s: %w", job.storeHash, encErr))
 						lock.Unlock()
 						continue
 					}
 					toWrite = encryptedData
+				} else if mgr.compression.Chunks {
+					var compressErr error
+					toWrite, compressErr = mgr.encodeChunkRepresentation(job.data)
+					if compressErr != nil {
+						recordErr(fmt.Errorf("compressing chunk %s: %w", job.storeHash, compressErr))
+						lock.Unlock()
+						continue
+					}
+				}
+				if !cacheLocally {
+					key := mgr.getObjectKey(activePrefix, job.storeHash)
+					if err := mgr.storage.UploadObject(key, bytes.NewReader(toWrite), int64(len(toWrite))); err != nil {
+						recordErr(fmt.Errorf("uploading chunk %d: %w", job.idx, err))
+					}
+					lock.Unlock()
+					continue
+				}
+
+				chunkFilePath := mgr.GetChunkFilePath(job.storeHash)
+				dir := filepath.Dir(chunkFilePath)
+				if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+					recordErr(fmt.Errorf("creating chunk dir %s: %w", dir, err))
+					lock.Unlock()
+					continue
+				}
+				chunkFile, err := os.Create(chunkFilePath)
+				if err != nil {
+					recordErr(fmt.Errorf("creating chunk %s: %w", chunkFilePath, err))
+					lock.Unlock()
+					continue
 				}
 
 				if _, writeErr := chunkFile.Write(toWrite); writeErr != nil {
 					chunkFile.Close()
-					errCh <- fmt.Errorf("writing chunk %d: %w", job.idx, writeErr)
+					recordErr(fmt.Errorf("writing chunk %d: %w", job.idx, writeErr))
 					lock.Unlock()
 					continue
 				}
 				chunkFile.Close()
 
-				if uploadErr := mgr.uploadFile(chunkPrefix, chunkFilePath); uploadErr != nil {
-					errCh <- fmt.Errorf("uploading chunk %d: %w", job.idx, uploadErr)
+				if uploadErr := mgr.uploadFile(activePrefix, chunkFilePath); uploadErr != nil {
+					recordErr(fmt.Errorf("uploading chunk %d: %w", job.idx, uploadErr))
 					lock.Unlock()
 					continue
 				}
@@ -2102,13 +2329,16 @@ func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revisio
 	buffer := make([]byte, mgr.chunkSize)
 	chunkIndex := 0
 	recipe := make([]byte, 0)
+	var queued map[string]struct{}
+	if !cacheLocally {
+		queued = make(map[string]struct{})
+	}
 
 	for {
 		n, readErr := io.ReadFull(reader, buffer)
 		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
 			close(jobs)
 			wg.Wait()
-			close(errCh)
 			return nil, chunkIndex, errors.Wrapf(readErr, "reading chunk %d", chunkIndex)
 		}
 		if n == 0 {
@@ -2119,15 +2349,19 @@ func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revisio
 		canonicalHash := md5.Sum(buffer[:n])
 
 		recipe = append(recipe, requestedHash[:]...)
-		requestedHashStr := hex.EncodeToString(requestedHash[:])
-		canonicalHashStr := hex.EncodeToString(canonicalHash[:])
-		if requestedHashStr != canonicalHashStr {
-			mgr.recordChunkAlias(requestedHashStr, canonicalHashStr)
+		storeHash := hex.EncodeToString(requestedHash[:])
+		if requestedHash != canonicalHash && !mgr.compression.Chunks && mgr.securityMode != SecurityModeNoImageSharing {
+			canonicalName := hex.EncodeToString(canonicalHash[:])
+			mgr.recordChunkAlias(storeHash, canonicalName)
+			storeHash = canonicalName
 		}
 
-		dataCopy := make([]byte, n)
-		copy(dataCopy, buffer[:n])
-		jobs <- chunkJob{idx: chunkIndex, storeHash: canonicalHashStr, data: dataCopy}
+		if _, exists := queued[storeHash]; !exists {
+			if queued != nil {
+				queued[storeHash] = struct{}{}
+			}
+			jobs <- chunkJob{idx: chunkIndex, storeHash: storeHash, data: bytes.Clone(buffer[:n])}
+		}
 
 		chunkIndex++
 		if readErr == io.EOF {
@@ -2137,17 +2371,9 @@ func (mgr *SnapshotManager) uploadChunkedMemoryContent(reader io.Reader, revisio
 
 	close(jobs)
 	wg.Wait()
-	close(errCh)
-
-	var firstErr error
-	for err := range errCh {
-		log.Printf("Chunk upload error: %v", err)
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
 
 	if firstErr != nil {
+		log.Printf("Chunk upload error: %v", firstErr)
 		return nil, chunkIndex, firstErr
 	}
 
@@ -2286,6 +2512,11 @@ func (mgr *SnapshotManager) downloadMemFile(snap *Snapshot) error {
 	}
 
 	var wg sync.WaitGroup
+	var firstErr error
+	var firstErrOnce sync.Once
+	recordErr := func(err error) {
+		firstErrOnce.Do(func() { firstErr = err })
+	}
 	jobs := make(chan job, len(hashes))
 
 	for w := 0; w < mgr.threads; w++ {
@@ -2298,13 +2529,13 @@ func (mgr *SnapshotManager) downloadMemFile(snap *Snapshot) error {
 
 				chunk_bytes, err := mgr.DownloadAndReturnChunk(hash)
 				if err != nil {
-					log.Printf("Error downloading chunk %d: %v", idx, err)
+					recordErr(fmt.Errorf("downloading memory chunk %d: %w", idx, err))
 					continue
 				}
 
 				offset := int64(idx * int(mgr.chunkSize))
 				if _, err := outFile.WriteAt(chunk_bytes, offset); err != nil {
-					log.Printf("Error writing chunk %d: %v", idx, err)
+					recordErr(fmt.Errorf("writing memory chunk %d: %w", idx, err))
 				}
 			}
 		}()
@@ -2316,6 +2547,9 @@ func (mgr *SnapshotManager) downloadMemFile(snap *Snapshot) error {
 	close(jobs)
 
 	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
 
 	log.Infof("downloadMemFile for snapshot %s completed in %s, %d chunks downloaded", snap.GetId(), time.Since(startTime), len(hashes))
 	return nil
@@ -2332,30 +2566,35 @@ func (mgr *SnapshotManager) DownloadAndReturnChunk(hash string) ([]byte, error) 
 
 	// Return from in-memory registry if already downloaded
 	if mgr.chunkRegistry.ChunkExists(hash) {
-		data, err := os.ReadFile(chunkFilePath)
+		stored, err := os.ReadFile(chunkFilePath)
 		if err == nil {
-
-			mgr.chunkRegistry.AddAccess(hash)
-
+			_ = mgr.chunkRegistry.AddAccess(hash)
 			if mgr.encryption {
-				EncryptData(data, data, EncryptionKey[:16])
+				if _, encErr := EncryptData(stored, stored, EncryptionKey[:16]); encErr != nil {
+					return nil, encErr
+				}
+				return stored, nil
 			}
-
-			return data, nil
+			return mgr.decodeChunkRepresentation(stored)
 		}
 		// Fallback to download if reading fails (e.g. file deleted)
 	}
 
 	// Download and store chunk
 	resolvedHash := mgr.ResolveChunkName(hash)
-	objectKey := mgr.getObjectKey(chunkPrefix, resolvedHash)
+	objectKey := mgr.getObjectKey(mgr.activeChunkPrefix(), resolvedHash)
 
-	data, err := mgr.storage.DownloadObject(objectKey)
+	stored, err := mgr.storage.DownloadObject(objectKey)
 	if err != nil {
 		return nil, errors.Wrapf(err, "downloading chunk %s", hash)
 	}
+	data, err := mgr.decodeChunkRepresentation(stored)
+	if err != nil {
+		return nil, errors.Wrapf(err, "decoding chunk %s", hash)
+	}
 
 	if !mgr.cleanChunks {
+		persistData := append([]byte(nil), stored...)
 		// Write to file in background
 		go func(data []byte, hash string) {
 			lockI, _ := mgr.chunkRegistry.chunkLocks.LoadOrStore(hash, &sync.Mutex{})
@@ -2370,8 +2609,8 @@ func (mgr *SnapshotManager) DownloadAndReturnChunk(hash string) ([]byte, error) 
 
 			chunkFilePath := mgr.GetChunkFilePath(hash)
 			dir := filepath.Dir(chunkFilePath)
-			if err = os.MkdirAll(dir, os.ModePerm); err != nil {
-				log.Errorf("creating chunk directory %s: %v", dir, err)
+			if mkErr := os.MkdirAll(dir, os.ModePerm); mkErr != nil {
+				log.Errorf("creating chunk directory %s: %v", dir, mkErr)
 				return
 			}
 
@@ -2382,17 +2621,23 @@ func (mgr *SnapshotManager) DownloadAndReturnChunk(hash string) ([]byte, error) 
 
 			// Mark as downloaded
 			mgr.chunkRegistry.AddAccess(hash)
-		}(data, hash)
+		}(persistData, hash)
 	}
 
 	if mgr.encryption {
-		EncryptData(data, data, EncryptionKey[:16])
+		if _, encErr := EncryptData(data, data, EncryptionKey[:16]); encErr != nil {
+			return nil, encErr
+		}
 	}
 
 	return data, nil
 }
 
 func (mgr *SnapshotManager) DownloadAndReturnChunkManaged(hash string) ([]byte, func(), error) {
+	if mgr.compression.Chunks {
+		data, err := mgr.DownloadAndReturnChunk(hash)
+		return data, func() {}, err
+	}
 	lockI, _ := mgr.chunkRegistry.chunkLocks.LoadOrStore(hash, &sync.Mutex{})
 	lock := lockI.(*sync.Mutex)
 
@@ -2438,7 +2683,7 @@ func (mgr *SnapshotManager) DownloadAndReturnChunkManaged(hash string) ([]byte, 
 	}
 
 	resolvedHash := mgr.ResolveChunkName(hash)
-	objectKey := mgr.getObjectKey(chunkPrefix, resolvedHash)
+	objectKey := mgr.getObjectKey(mgr.activeChunkPrefix(), resolvedHash)
 	data, err := mgr.storage.DownloadObject(objectKey)
 	if err != nil {
 		return nil, func() {}, errors.Wrapf(err, "downloading chunk %s", hash)
@@ -2512,7 +2757,7 @@ func (mgr *SnapshotManager) DownloadChunk(hash string) error {
 	chunkFilePath := mgr.GetChunkFilePath(hash)
 
 	resolvedHash := mgr.ResolveChunkName(hash)
-	if err := mgr.downloadFile(chunkPrefix, chunkFilePath, resolvedHash); err != nil {
+	if err := mgr.downloadFile(mgr.activeChunkPrefix(), chunkFilePath, resolvedHash); err != nil {
 		return err
 	}
 
@@ -2557,7 +2802,7 @@ func (mgr *SnapshotManager) removeChunkFile(hash string) error {
 }
 
 func (mgr *SnapshotManager) GetChunkFilePath(hash string) string {
-	return filepath.Join(mgr.baseFolder, chunkPrefix, hash[:2], hash)
+	return filepath.Join(mgr.baseFolder, mgr.activeChunkPrefix(), hash[:2], hash)
 }
 
 // uploadFile uploads a single file to MinIO under the specified revision and file name.
@@ -2579,93 +2824,28 @@ func (mgr *SnapshotManager) downloadFile(revision, filePath, fileName string) er
 }
 
 func (mgr *SnapshotManager) GetWorkingSetContent(snap *Snapshot) ([]byte, error) {
-	decode := func(data []byte) ([]byte, error) {
-		decoded, _, err := decompressWorkingSetContentIfNeeded(data)
-		if err != nil {
-			return nil, errors.Wrapf(err, "decompressing working set content")
-		}
-		return decoded, nil
+	data, release, _, _, err := mgr.GetWorkingSetContentManaged(snap)
+	defer release()
+	if err != nil {
+		return nil, err
 	}
-
-	if mgr.securityMode == "full" {
-		data, err := mgr.GetSnapshotFileContent(snap, snap.GetWSContentFilePath())
-		if err != nil {
-			return nil, err
-		}
-		return decode(data)
-	}
-
-	data, err := mgr.GetSnapshotFileContent(snap, snap.GetWSPrivateContentFilePath())
-	if err == nil {
-		return decode(data)
-	}
-
-	fallbackData, fallbackErr := mgr.GetSnapshotFileContent(snap, snap.GetWSContentFilePath())
-	if fallbackErr != nil {
-		return nil, fallbackErr
-	}
-	return decode(fallbackData)
+	return append([]byte(nil), data...), nil
 }
 
 func (mgr *SnapshotManager) GetWorkingSetContentSources(snap *Snapshot) (*WorkingSetContentSources, error) {
-	if mgr.securityMode == "full" {
-		return nil, nil
-	}
-
-	privateContentSource := WorkingSetContentSource{CompressedSizeBytes: -1}
-	privateRaw, err := mgr.GetSnapshotFileContent(snap, snap.GetWSPrivateContentFilePath())
-	if err == nil {
-		decodedPrivate, isCompressed, decodeErr := decompressWorkingSetContentIfNeeded(privateRaw)
-		if decodeErr != nil {
-			return nil, errors.Wrapf(decodeErr, "decompressing private working set content")
-		}
-		privateContentSource.Content = decodedPrivate
-		privateContentSource.CompressedSizeBytes = int64(len(privateRaw))
-		privateContentSource.IsCompressed = isCompressed
-	} else {
-		legacyRaw, legacyErr := mgr.GetSnapshotFileContent(snap, snap.GetWSContentFilePath())
-		if legacyErr == nil {
-			decodedLegacy, isCompressed, decodeErr := decompressWorkingSetContentIfNeeded(legacyRaw)
-			if decodeErr != nil {
-				return nil, errors.Wrapf(decodeErr, "decompressing legacy working set content")
-			}
-			privateContentSource.Content = decodedLegacy
-			privateContentSource.CompressedSizeBytes = int64(len(legacyRaw))
-			privateContentSource.IsCompressed = isCompressed
-		}
-	}
-
-	privateIndex, err := mgr.GetSnapshotFileContent(snap, snap.GetWSPrivateIndexFilePath())
-	if err != nil {
-		privateIndex = nil
-	}
-	privateContentSource.Index = privateIndex
-
-	baseSource, err := mgr.getSharedWSSource("")
+	sources, release, err := mgr.GetWorkingSetContentSourcesManaged(snap)
 	if err != nil {
 		return nil, err
 	}
-
-	imageSource, err := mgr.getSharedWSSource(normalizeImageName(snap.GetImage()))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(privateContentSource.Content) == 0 && len(privateContentSource.Index) == 0 && baseSource == nil && imageSource == nil {
+	defer release()
+	if sources == nil {
 		return nil, nil
 	}
-
-	sources := &WorkingSetContentSources{
-		Private: privateContentSource,
-	}
-	if baseSource != nil {
-		sources.BaseRootfs = *baseSource
-	}
-	if imageSource != nil {
-		sources.Image = *imageSource
-	}
-
-	return sources, nil
+	// The unmanaged caller owns private bytes after the managed mmap is released.
+	result := *sources
+	result.Private.Content = append([]byte(nil), sources.Private.Content...)
+	result.Private.Index = append([]byte(nil), sources.Private.Index...)
+	return &result, nil
 }
 
 func (mgr *SnapshotManager) getSharedWSSource(imageName string) (*WorkingSetContentSource, error) {
@@ -2850,6 +3030,14 @@ func (mgr *SnapshotManager) GetWorkingSetPagesManaged(snap *Snapshot) ([]byte, f
 	return mgr.GetSnapshotFileContentManaged(snap, snap.GetWSFilePath())
 }
 
+func (mgr *SnapshotManager) GetWorkingSetPagesManagedContext(ctx context.Context, snap *Snapshot) ([]byte, func(), error) {
+	if !mgr.compression.WorkingSet {
+		return mgr.GetWorkingSetPagesManaged(snap)
+	}
+	data, err := mgr.readWSMetadataContext(ctx, snap, snap.GetWSFilePath())
+	return data, func() {}, err
+}
+
 func (mgr *SnapshotManager) GetUffdMemoryContent(snap *Snapshot, lazy bool) ([]byte, error) {
 	if lazy {
 		return mgr.GetSnapshotFileContent(snap, snap.GetRecipeFilePath())
@@ -2865,77 +3053,64 @@ func (mgr *SnapshotManager) GetUffdMemoryContentManaged(snap *Snapshot, lazy boo
 }
 
 func (mgr *SnapshotManager) GetWorkingSetContentManaged(snap *Snapshot) ([]byte, func(), int64, bool, error) {
-	decodeManaged := func(data []byte, releaseFn func()) ([]byte, func(), int64, bool, error) {
-		decoded, isCompressed, err := decompressWorkingSetContentIfNeeded(data)
-		if err != nil {
-			return nil, releaseFn, -1, false, errors.Wrapf(err, "decompressing working set content")
-		}
-		return decoded, releaseFn, int64(len(data)), isCompressed, nil
-	}
+	return mgr.GetWorkingSetContentManagedContext(context.Background(), snap)
+}
 
-	if mgr.securityMode == "full" {
-		data, releaseFn, err := mgr.GetSnapshotFileContentManaged(snap, snap.GetWSContentFilePath())
-		if err != nil {
-			return nil, releaseFn, -1, false, err
-		}
-		return decodeManaged(data, releaseFn)
+func (mgr *SnapshotManager) GetWorkingSetContentManagedContext(ctx context.Context, snap *Snapshot) ([]byte, func(), int64, bool, error) {
+	path := snap.GetWSPrivateContentFilePath()
+	if mgr.securityMode == SecurityModeFull {
+		path = snap.GetWSContentFilePath()
 	}
-
-	data, releaseFn, err := mgr.GetSnapshotFileContentManaged(snap, snap.GetWSPrivateContentFilePath())
-	if err == nil {
-		return decodeManaged(data, releaseFn)
+	if mgr.compression.WorkingSet {
+		data, release, size, err := mgr.getWorkingSetPathManagedContext(ctx, snap, path)
+		return data, release, size, err == nil, err
 	}
-
-	fallbackData, fallbackRelease, fallbackErr := mgr.GetSnapshotFileContentManaged(snap, snap.GetWSContentFilePath())
-	if fallbackErr == nil {
-		return decodeManaged(fallbackData, fallbackRelease)
+	data, release, err := mgr.GetSnapshotFileContentManaged(snap, path)
+	if err != nil && mgr.securityMode != SecurityModeFull {
+		release()
+		data, release, err = mgr.GetSnapshotFileContentManaged(snap, snap.GetWSContentFilePath())
 	}
-
-	return nil, combineReleaseFuncs(releaseFn, fallbackRelease), -1, false, fallbackErr
+	if err != nil {
+		return nil, release, -1, false, err
+	}
+	decoded, compressed, err := decompressWorkingSetContentIfNeeded(data)
+	if err != nil {
+		return nil, release, -1, compressed, errors.Wrap(err, "decompressing working set content")
+	}
+	return decoded, release, int64(len(data)), compressed, nil
 }
 
 func (mgr *SnapshotManager) GetWorkingSetContentSourcesManaged(snap *Snapshot) (*WorkingSetContentSources, func(), error) {
-	if mgr.securityMode == "full" {
+	return mgr.GetWorkingSetContentSourcesManagedContext(context.Background(), snap)
+}
+
+func (mgr *SnapshotManager) GetWorkingSetContentSourcesManagedContext(ctx context.Context, snap *Snapshot) (*WorkingSetContentSources, func(), error) {
+	if mgr.securityMode == SecurityModeFull {
 		return nil, func() {}, nil
 	}
 
-	privateContent := []byte(nil)
-	privateContentRelease := func() {}
-	privateCompressedSize := int64(-1)
-	privateCompressed := false
-
-	privateRaw, privateRawRelease, err := mgr.GetSnapshotFileContentManaged(snap, snap.GetWSPrivateContentFilePath())
-	if err == nil {
-		decodedPrivate, isCompressed, decodeErr := decompressWorkingSetContentIfNeeded(privateRaw)
-		if decodeErr != nil {
-			if privateRawRelease != nil {
-				privateRawRelease()
-			}
-			return nil, func() {}, errors.Wrapf(decodeErr, "decompressing private working set content")
+	privateContent, privateContentRelease, privateCompressedSize, privateCompressed, err := mgr.GetWorkingSetContentManagedContext(ctx, snap)
+	if err != nil {
+		privateContentRelease()
+		if mgr.RequiresCompressedWorkingSet(snap) || privateCompressed {
+			return nil, func() {}, errors.Wrap(err, "loading private working set")
 		}
-		privateContent = decodedPrivate
-		privateContentRelease = privateRawRelease
-		privateCompressedSize = int64(len(privateRaw))
-		privateCompressed = isCompressed
-	} else {
-		legacyRaw, legacyRelease, legacyErr := mgr.GetSnapshotFileContentManaged(snap, snap.GetWSContentFilePath())
-		if legacyErr == nil {
-			decodedLegacy, isCompressed, decodeErr := decompressWorkingSetContentIfNeeded(legacyRaw)
-			if decodeErr != nil {
-				if legacyRelease != nil {
-					legacyRelease()
-				}
-				return nil, func() {}, errors.Wrapf(decodeErr, "decompressing legacy working set content")
-			}
-			privateContent = decodedLegacy
-			privateContentRelease = legacyRelease
-			privateCompressedSize = int64(len(legacyRaw))
-			privateCompressed = isCompressed
-		}
+		privateContent = nil
+		privateContentRelease = func() {}
 	}
 
-	privateIndex, privateIndexRelease, err := mgr.GetSnapshotFileContentManaged(snap, snap.GetWSPrivateIndexFilePath())
+	var privateIndex []byte
+	privateIndexRelease := func() {}
+	if mgr.compression.WorkingSet {
+		privateIndex, err = mgr.readWSMetadataContext(ctx, snap, snap.GetWSPrivateIndexFilePath())
+	} else {
+		privateIndex, privateIndexRelease, err = mgr.GetSnapshotFileContentManaged(snap, snap.GetWSPrivateIndexFilePath())
+	}
 	if err != nil {
+		if mgr.RequiresCompressedWorkingSet(snap) {
+			combineReleaseFuncs(privateContentRelease, privateIndexRelease)()
+			return nil, func() {}, fmt.Errorf("required private WS index: %w", err)
+		}
 		privateIndex = nil
 		privateIndexRelease = func() {}
 	}
@@ -2946,10 +3121,13 @@ func (mgr *SnapshotManager) GetWorkingSetContentSourcesManaged(snap *Snapshot) (
 		return nil, func() {}, err
 	}
 
-	imageSource, err := mgr.getSharedWSSource(normalizeImageName(snap.GetImage()))
-	if err != nil {
-		combineReleaseFuncs(privateContentRelease, privateIndexRelease)()
-		return nil, func() {}, err
+	var imageSource *WorkingSetContentSource
+	if mgr.sharesImagePages() {
+		imageSource, err = mgr.getSharedWSSource(normalizeImageName(snap.GetImage()))
+		if err != nil {
+			combineReleaseFuncs(privateContentRelease, privateIndexRelease)()
+			return nil, func() {}, err
+		}
 	}
 
 	releaseFn := combineReleaseFuncs(privateContentRelease, privateIndexRelease)
@@ -2974,6 +3152,29 @@ func (mgr *SnapshotManager) GetWorkingSetContentSourcesManaged(snap *Snapshot) (
 	}
 
 	return sources, releaseFn, nil
+}
+
+type captureReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (reader *captureReadCloser) Close() error {
+	return reader.closer.Close()
+}
+
+type fixedSliceWriter struct {
+	data []byte
+	pos  int
+}
+
+func (writer *fixedSliceWriter) Write(data []byte) (int, error) {
+	if len(data) > len(writer.data)-writer.pos {
+		return 0, io.ErrShortBuffer
+	}
+	copy(writer.data[writer.pos:], data)
+	writer.pos += len(data)
+	return len(data), nil
 }
 
 func (mgr *SnapshotManager) GetSnapshotFileContent(snap *Snapshot, localPath string) ([]byte, error) {
@@ -3094,10 +3295,29 @@ func (mgr *SnapshotManager) getFileContentManaged(revision, localPath string) ([
 
 func (mgr *SnapshotManager) isWorkingSetCacheFile(localPath string) bool {
 	name := filepath.Base(localPath)
-	return name == "working_set_pages" ||
-		name == "working_set_pages_content" ||
-		name == "working_set_pages_content_private" ||
-		name == "working_set_pages_index_private"
+	for _, candidate := range workingSetCacheFileNames() {
+		if name == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+func workingSetCacheFileNames() []string {
+	return []string{
+		"working_set_pages",
+		"working_set_pages_content",
+		"working_set_pages_content.zstd.frames",
+		"working_set_pages_content.zstd.json",
+		"working_set_pages_content.zstd.streams",
+		"working_set_pages_content.zstd.streams.json",
+		"working_set_pages_content_private",
+		"working_set_pages_content_private.zstd.frames",
+		"working_set_pages_content_private.zstd.json",
+		"working_set_pages_content_private.zstd.streams",
+		"working_set_pages_content_private.zstd.streams.json",
+		"working_set_pages_index_private",
+	}
 }
 
 func (mgr *SnapshotManager) registerWorkingSetAccessForPath(localPath string) {
@@ -3106,7 +3326,7 @@ func (mgr *SnapshotManager) registerWorkingSetAccessForPath(localPath string) {
 	}
 
 	revision := filepath.Base(filepath.Dir(localPath))
-	if revision == "" || revision == "." || revision == chunkPrefix || revision == wsSharedPrefix {
+	if revision == "" || revision == "." || isChunkNamespace(revision) || revision == wsSharedPrefix {
 		return
 	}
 
@@ -3116,16 +3336,12 @@ func (mgr *SnapshotManager) registerWorkingSetAccessForPath(localPath string) {
 }
 
 func (mgr *SnapshotManager) getWorkingSetSizeInChunks(revision string) uint64 {
-	files := []string{
-		"working_set_pages",
-		"working_set_pages_content",
-		"working_set_pages_content_private",
-		"working_set_pages_index_private",
-	}
-
 	snapDir := filepath.Join(mgr.baseFolder, revision)
 	var totalSize uint64
-	for _, name := range files {
+	for _, name := range workingSetCacheFileNames() {
+		if !hasCommittedStreamCompanion(snapDir, name) {
+			continue
+		}
 		path := filepath.Join(snapDir, name)
 		if stat, err := os.Stat(path); err == nil && stat != nil && stat.Size() > 0 {
 			totalSize += uint64(stat.Size())
@@ -3145,16 +3361,11 @@ func (mgr *SnapshotManager) getWorkingSetSizeInChunks(revision string) uint64 {
 }
 
 func (mgr *SnapshotManager) removeWorkingSetFiles(revision string) error {
-	files := []string{
-		"working_set_pages",
-		"working_set_pages_content",
-		"working_set_pages_content_private",
-		"working_set_pages_index_private",
-	}
-
+	// Caller holds deletionLock exclusively (including eviction's stats lock).
+	mgr.streamEpoch(revision).Add(1)
 	snapDir := filepath.Join(mgr.baseFolder, revision)
 	var firstErr error
-	for _, name := range files {
+	for _, name := range workingSetCacheFileNames() {
 		path := filepath.Join(snapDir, name)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			if firstErr == nil {
@@ -3206,7 +3417,7 @@ func (mgr *SnapshotManager) SnapshotExists(revision string) (bool, error) {
 
 // Helper function to construct object keys (you may need to adjust this based on your key structure)
 func (mgr *SnapshotManager) getObjectKey(revision, fileName string) string {
-	if revision == chunkPrefix {
+	if isChunkNamespace(revision) {
 		return fmt.Sprintf("%s/%s/%s", revision, fileName[:2], fileName)
 	}
 	return fmt.Sprintf("%s/%s", revision, fileName)
@@ -3221,6 +3432,13 @@ func (mgr *SnapshotManager) getChunkAliasLocalPath() string {
 }
 
 func (mgr *SnapshotManager) ResolveChunkName(requestedHash string) string {
+	if mgr.compression.Chunks || mgr.securityMode == SecurityModeNoImageSharing {
+		return requestedHash
+	}
+	return mgr.resolveChunkAlias(requestedHash)
+}
+
+func (mgr *SnapshotManager) resolveChunkAlias(requestedHash string) string {
 	mgr.chunkAliasMu.RLock()
 	defer mgr.chunkAliasMu.RUnlock()
 
@@ -3306,13 +3524,12 @@ func (mgr *SnapshotManager) RefreshChunkAliasMapFromRemote() error {
 }
 
 func (mgr *SnapshotManager) UploadChunkAliasMap() error {
-	mgr.chunkAliasMu.RLock()
+	mgr.chunkAliasMu.Lock()
+	defer mgr.chunkAliasMu.Unlock()
 	if !mgr.chunkAliasesDirty {
-		mgr.chunkAliasMu.RUnlock()
 		return nil
 	}
 	payload, err := json.Marshal(mgr.chunkAliases)
-	mgr.chunkAliasMu.RUnlock()
 	if err != nil {
 		return errors.Wrapf(err, "serializing chunk alias map")
 	}
@@ -3330,14 +3547,21 @@ func (mgr *SnapshotManager) UploadChunkAliasMap() error {
 		}
 	}
 
-	mgr.chunkAliasMu.Lock()
 	mgr.chunkAliasesDirty = false
-	mgr.chunkAliasMu.Unlock()
 	return nil
 }
 
 func (mgr *SnapshotManager) IsChunkSensitive(hash [16]byte, image string) bool {
-	return isHashSensitiveChunk(hash, image)
+	switch mgr.securityMode {
+	case SecurityModeFull:
+		return true
+	case SecurityModePartial:
+		return isHashSensitiveChunk(hash, image)
+	case SecurityModeNoImageSharing:
+		return image != "" && !mgr.isBaseRootfsChunk(hash)
+	default:
+		return false
+	}
 }
 
 // EnsureRemoteSnapshotChunked converts an existing remote snapshot to chunked format in-place.
@@ -3368,7 +3592,69 @@ func (mgr *SnapshotManager) EnsureRemoteSnapshotChunked(revision string) error {
 		return mgr.convertRemoteUnchunkedSnapshot(revision, tempSnap.Image)
 	}
 
+	if mgr.compression.Chunks || mgr.securityMode == SecurityModeNoImageSharing || mgr.securityMode == SecurityModeFullDedup {
+		return mgr.rekeyRemoteRecipe(revision, tempSnap.Image, recipeData)
+	}
 	return mgr.rewriteRemoteRecipeForSecurityMode(revision, tempSnap.Image, recipeData)
+}
+
+// EnsureRemoteSnapshotChunkRepresentation materializes the configured physical
+// representation for every chunk referenced by an already chunked snapshot
+// without changing the snapshot's recipe.  This is the matched-codec path: the
+// provenance policy and its derived chunk keys were fixed when the raw corpus
+// was created, so recomputing them here could salt private keys a second time
+// or reclassify image pages with a different image inventory.
+func (mgr *SnapshotManager) EnsureRemoteSnapshotChunkRepresentation(revision string) error {
+	if !mgr.chunking {
+		return errors.New("chunking must be enabled to convert remote snapshot chunks")
+	}
+	if mgr.storage == nil {
+		return errors.New("storage backend is not configured")
+	}
+	if !mgr.compression.Chunks {
+		return errors.New("chunk compression must be enabled to materialize a compressed representation")
+	}
+
+	recipeKey := mgr.getObjectKey(revision, "recipe_file")
+	recipeData, err := mgr.storage.DownloadObject(recipeKey)
+	if err != nil {
+		return errors.Wrapf(err, "downloading recipe_file for %s", revision)
+	}
+	if len(recipeData)%md5.Size != 0 {
+		return fmt.Errorf("recipe_file for %s has invalid length %d", revision, len(recipeData))
+	}
+
+	seen := make(map[string]struct{}, len(recipeData)/md5.Size)
+	for offset := 0; offset < len(recipeData); offset += md5.Size {
+		hash := hex.EncodeToString(recipeData[offset : offset+md5.Size])
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		seen[hash] = struct{}{}
+
+		compressedKey := mgr.getObjectKey(mgr.activeChunkPrefix(), hash)
+		exists, existsErr := mgr.storage.Exists(compressedKey)
+		if existsErr != nil {
+			return errors.Wrapf(existsErr, "checking compressed chunk %s", hash)
+		}
+		if exists {
+			continue
+		}
+
+		raw, downloadErr := mgr.downloadRawChunkForConversion(hash)
+		if downloadErr != nil {
+			return errors.Wrapf(downloadErr, "downloading recipe-referenced raw chunk %s", hash)
+		}
+		stored, encodeErr := mgr.encodeChunkRepresentation(raw)
+		if encodeErr != nil {
+			return errors.Wrapf(encodeErr, "compressing recipe-referenced chunk %s", hash)
+		}
+		if uploadErr := mgr.storage.UploadObject(compressedKey, bytes.NewReader(stored), int64(len(stored))); uploadErr != nil {
+			return errors.Wrapf(uploadErr, "uploading compressed chunk %s", hash)
+		}
+	}
+
+	return nil
 }
 
 func (mgr *SnapshotManager) rewriteRemoteRecipeForSecurityMode(revision, image string, recipeData []byte) error {
@@ -3384,25 +3670,12 @@ func (mgr *SnapshotManager) rewriteRemoteRecipeForSecurityMode(revision, image s
 		var currentHash [md5.Size]byte
 		copy(currentHash[:], recipeData[i:i+md5.Size])
 
-		isSensitive := false
-		if mgr.securityMode == "full" {
-			isSensitive = true
-		} else if mgr.securityMode == "partial" {
-			isSensitive = mgr.IsChunkSensitive(currentHash, image)
-		}
-
-		if !isSensitive {
+		if !mgr.IsChunkSensitive(currentHash, image) {
 			continue
 		}
-
-		newHashBytes := md5.Sum(append(currentHash[:], []byte(revision)...))
-		newHashStr := hex.EncodeToString(newHashBytes[:])
-		currentHashStr := hex.EncodeToString(currentHash[:])
-		if newHashStr != currentHashStr {
-			mgr.recordChunkAlias(newHashStr, currentHashStr)
-		}
-
-		copy(newRecipe[i:i+md5.Size], newHashBytes[:])
+		targetHash := md5.Sum(append(currentHash[:], []byte(revision)...))
+		mgr.recordChunkAlias(hex.EncodeToString(targetHash[:]), hex.EncodeToString(currentHash[:]))
+		copy(newRecipe[i:i+md5.Size], targetHash[:])
 		modified = true
 	}
 
@@ -3422,6 +3695,82 @@ func (mgr *SnapshotManager) rewriteRemoteRecipeForSecurityMode(revision, image s
 	return nil
 }
 
+// Rekey from content so conversion also works on previously salted recipes,
+// including recipes copied from another revision.
+func (mgr *SnapshotManager) rekeyRemoteRecipe(revision, image string, recipe []byte) error {
+	if len(recipe)%md5.Size != 0 {
+		return fmt.Errorf("recipe_file for %s has invalid length %d", revision, len(recipe))
+	}
+
+	newRecipe := make([]byte, len(recipe))
+	rekeyed := make(map[[md5.Size]byte][md5.Size]byte)
+	for offset := 0; offset < len(recipe); offset += md5.Size {
+		oldHash := [md5.Size]byte(recipe[offset : offset+md5.Size])
+		newHash, seen := rekeyed[oldHash]
+		if !seen {
+			source := hex.EncodeToString(oldHash[:])
+			content, err := mgr.downloadRawChunkForConversion(source)
+			if err != nil {
+				return errors.Wrapf(err, "reading chunk %s for %s", source, revision)
+			}
+			raw := content
+			if mgr.encryption {
+				raw, err = EncryptData(content, make([]byte, len(content)), EncryptionKey[:16])
+				if err != nil {
+					return errors.Wrapf(err, "decrypting chunk %s for %s", source, revision)
+				}
+			}
+			newHash = mgr.DeriveChunkHash(raw, revision, image)
+			target := hex.EncodeToString(newHash[:])
+			if err := mgr.materializeChunk(target, content); err != nil {
+				return err
+			}
+			rekeyed[oldHash] = newHash
+		}
+		copy(newRecipe[offset:offset+md5.Size], newHash[:])
+	}
+	if bytes.Equal(recipe, newRecipe) {
+		return nil
+	}
+
+	return mgr.storage.UploadObject(mgr.getObjectKey(revision, "recipe_file"), bytes.NewReader(newRecipe), int64(len(newRecipe)))
+}
+
+func (mgr *SnapshotManager) downloadRawChunkForConversion(hash string) ([]byte, error) {
+	read := func(name string) ([]byte, error) {
+		if mgr.compression.Chunks {
+			stored, err := mgr.storage.DownloadObject(mgr.getObjectKey(mgr.activeChunkPrefix(), name))
+			if err == nil {
+				return mgr.decodeChunkRepresentation(stored)
+			}
+		}
+		return mgr.storage.DownloadObject(mgr.getObjectKey(chunkPrefix, name))
+	}
+	raw, err := read(hash)
+	if err != nil {
+		if alias := mgr.resolveChunkAlias(hash); alias != hash {
+			return read(alias)
+		}
+	}
+	return raw, err
+}
+
+func (mgr *SnapshotManager) materializeChunk(hash string, content []byte) error {
+	key := mgr.getObjectKey(mgr.activeChunkPrefix(), hash)
+	exists, err := mgr.storage.Exists(key)
+	if err != nil {
+		return errors.Wrapf(err, "checking converted chunk %s", key)
+	}
+	if exists {
+		return nil
+	}
+	stored, err := mgr.encodeChunkRepresentation(content)
+	if err != nil {
+		return errors.Wrapf(err, "compressing converted chunk %s", key)
+	}
+	return mgr.storage.UploadObject(key, bytes.NewReader(stored), int64(len(stored)))
+}
+
 func (mgr *SnapshotManager) convertRemoteUnchunkedSnapshot(revision, image string) error {
 	memKey := mgr.getObjectKey(revision, "mem_file")
 	memData, err := mgr.storage.DownloadObject(memKey)
@@ -3429,7 +3778,7 @@ func (mgr *SnapshotManager) convertRemoteUnchunkedSnapshot(revision, image strin
 		return errors.Wrapf(err, "downloading mem_file for %s", revision)
 	}
 
-	recipe, _, err := mgr.uploadChunkedMemoryContent(bytes.NewReader(memData), revision, image)
+	recipe, _, err := mgr.uploadChunkedMemoryContent(bytes.NewReader(memData), revision, image, false)
 	if err != nil {
 		return errors.Wrapf(err, "uploading chunked content for %s", revision)
 	}

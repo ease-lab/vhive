@@ -325,7 +325,6 @@ type Orchestrator struct {
 	isWSPulling       bool
 	isWSCoalescing    bool
 	isWSRecording     bool
-	isWSCompression   bool
 	isChunkingEnabled bool
 	chunkSize         uint64
 	snapshotsDir      string
@@ -351,6 +350,7 @@ type Orchestrator struct {
 	memoryManager *manager.MemoryManager
 
 	securityMode string
+	compression  snapshotting.CompressionConfig
 }
 
 // NewOrchestrator Initializes a new orchestrator
@@ -369,6 +369,7 @@ func NewOrchestrator(snapshotter, hostIface string, opts ...OrchestratorOption) 
 	o.minioAddr = "10.96.0.46:9000"
 	o.minioAccessKey = "minio"
 	o.minioSecretKey = "minio123"
+	o.compression = snapshotting.DefaultCompressionConfig()
 
 	o.dns = getK8sDNS()
 
@@ -460,7 +461,9 @@ func NewOrchestrator(snapshotter, hostIface string, opts ...OrchestratorOption) 
 	}
 	o.snapshotManager = snapshotting.NewSnapshotManager(o.snapshotsStorage, objectStore, o.isChunkingEnabled, false,
 		o.isLazyMode, o.isWSPulling, o.isWSCoalescing, o.isWSRecording, o.chunkSize, o.cacheSize, o.securityMode, o.threads, o.encryption, o.cleanChunks)
-	o.snapshotManager.SetWorkingSetCompression(o.isWSCompression)
+	if err := o.snapshotManager.ConfigureCompression(o.compression); err != nil {
+		log.WithError(err).Fatal("invalid snapshot compression configuration")
+	}
 
 	return o
 }

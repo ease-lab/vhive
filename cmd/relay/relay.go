@@ -38,11 +38,32 @@ var (
 	snapMgr    *snapshotting.SnapshotManager
 	imageMap   map[string]string
 	relayPort  = 0
-	mu         = &sync.Mutex{}
 	cleaning   *bool
 	baseSnap   *bool
 	dropCaches *bool
+	cleanMu    sync.Mutex
+	cleanUsers = make(map[string]int)
 )
+
+// In remote-only runs, keep local metadata while an invocation is using it.
+// The snapshot manager independently bypasses the chunk and working-set caches.
+func retainCleanSnapshot(revision string) func() {
+	if !*cleaning {
+		return func() {}
+	}
+	cleanMu.Lock()
+	cleanUsers[revision]++
+	cleanMu.Unlock()
+	return func() {
+		cleanMu.Lock()
+		defer cleanMu.Unlock()
+		cleanUsers[revision]--
+		if cleanUsers[revision] == 0 {
+			delete(cleanUsers, revision)
+			_ = snapMgr.DeleteSnapshot(revision)
+		}
+	}
+}
 
 func dropLinuxPageCaches() {
 	if err := exec.Command("sync").Run(); err != nil {
@@ -90,6 +111,12 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	} else {
 		rev = strings.Join(strings.Split(rev, "-")[:len(strings.Split(rev, "-"))-2], "-") // remove the unique suffix added by Knative
 	}
+	releaseSnapshot := retainCleanSnapshot(rev)
+	defer func() {
+		if releaseSnapshot != nil {
+			releaseSnapshot()
+		}
+	}()
 	env := r.Header.Get("env")
 	envArr := []string{}
 	if env != "" {
@@ -115,8 +142,6 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	if snap, err = snapMgr.AcquireSnapshot(rev); err == nil { // local case
 		log.Debugf("Using snapshot for rev %s", rev)
 		resp, metric, err = orch.LoadSnapshot(ctx, snap, false, false)
-		log.Debugf("Loaded snapshot for rev %s in %v", rev, metric.Total())
-		metric.PrintAll()
 	} else if ok, err = snapMgr.SnapshotExists(rev); err == nil && ok { // remote case
 		log.Debugf("Using remote snapshot for rev %s", rev)
 		startDownload := time.Now()
@@ -134,13 +159,6 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, metric, err = orch.LoadSnapshot(ctx, snap, false, false)
-		if err != nil {
-			log.Errorf("LoadSnapshot error is %v", err)
-			http.Error(w, fmt.Sprintf("Snapshot Load Error, metric: %p", metric), http.StatusInternalServerError)
-		}
-		log.Debugf("Snapshot Load Result: metric: %p", metric)
-		log.Debugf("Loaded snapshot for rev %s in %v", rev, metric.Total())
-		metric.PrintAll()
 	} else if *baseSnap { // start from base snapshot case
 		log.Debugf("No snapshot for rev %s, starting from base snapshot", rev)
 		resp, err = orch.StartWithBaseSnapshot(ctx, image, envArr, argsArr)
@@ -154,8 +172,19 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		// cancel()
 		return
 	}
+	if metric != nil {
+		log.Debugf("Loaded snapshot for rev %s in %v", rev, metric.Total())
+		metric.PrintAll()
+	}
 
 	vmId := resp.VMID
+	stopVM := func(release func()) {
+		defer release()
+		orch.StopSingleVM(ctx, vmId)
+		if *dropCaches {
+			dropLinuxPageCaches()
+		}
+	}
 
 	log.Debugf("created VM with ID %s and IP %s for revision %s", resp.VMID, resp.GuestIP, r.Header.Get("revision"))
 
@@ -165,7 +194,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	cancelReady()
 	if err != nil {
 		log.Errorf("VM %s did not become ready: %v", vmId, err)
-		go orch.StopSingleVM(ctx, vmId)
+		go stopVM(releaseSnapshot)
+		releaseSnapshot = nil
 		http.Error(w, fmt.Sprintf("Function startup failed: %v", err), http.StatusServiceUnavailable)
 		return
 	}
@@ -184,8 +214,9 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 	log.Debugf("Invocation to %s completed in %v with status %d", vmId, time.Since(startTime), recorder.status)
 
-	go func() {
+	go func(release func()) {
 		log.Debugf("removing %s", vmId)
+		defer stopVM(release)
 		if snap == nil && err == nil && recorder.status == http.StatusOK {
 			snap, err = snapMgr.InitSnapshot(rev, image)
 			if err != nil && strings.Contains(err.Error(), "Snapshot") && strings.Contains(err.Error(), "already exists") {
@@ -199,15 +230,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 			}
 			log.Debugf("finished snapshotting %s", vmId)
 		}
-		orch.StopSingleVM(ctx, vmId)
-		if *cleaning {
-			snapMgr.DeleteSnapshot(rev)
-		}
-		if *dropCaches {
-			dropLinuxPageCaches()
-		}
-		// cancel()
-	}()
+	}(releaseSnapshot)
+	releaseSnapshot = nil
 }
 
 func main() {
@@ -228,23 +252,46 @@ func main() {
 	isWSEnabled := flag.Bool("ws", false, "Enable working set pulling for UPFs in lazy mode")
 	isWSCoalescing := flag.Bool("wsCoalescing", false, "Enable coalescing of working set pulls for multiple UPF-enabled VMs")
 	isWSRecording := flag.Bool("wsRecording", false, "Enable recording of working set pages accessed during function execution")
-	isWSCompression := flag.Bool("wsCompression", false, "Compress monolithic/private working set contents on disk and in MinIO")
+	isWSCompression := flag.Bool("wsCompression", false, "Store coalesced private/full working sets as eight independent Zstd streams")
+	isChunkCompression := flag.Bool("chunkCompression", false, "Store each snapshot memory chunk as an independent Zstd frame")
+	zstdLevel := flag.Int("zstdLevel", snapshotting.DefaultZstdLevel, "Zstd compression level")
+	zstdWSLayout := flag.String("zstdWSLayout", snapshotting.DefaultCompressionConfig().WSLayout, "Coalesced working set layout (streams8-v1)")
+	zstdFetchers := flag.Int("zstdFetchers", snapshotting.DefaultZstdFetchers, "Working set stream fetcher count (must be 8)")
 	hostIface := flag.String("hostIface", "", "Host net-interface for the VMs to bind to for internet access")
 	netPoolSize := flag.Int("netPoolSize", 10, "Amount of network configs to preallocate in a pool")
 	vethPrefix := flag.String("vethPrefix", "172.17", "Prefix for IP addresses of veth devices, expected subnet is /16")
 	clonePrefix := flag.String("clonePrefix", "172.18", "Prefix for node-accessible IP addresses of uVMs, expected subnet is /16")
 	dockerCredentials := flag.String("dockerCredentials", `{"docker-credentials":{"ghcr.io":{"username":"","password":""}}}`, "Docker credentials for pulling images from inside a microVM") // https://github.com/firecracker-microvm/firecracker-containerd/blob/main/docker-credential-mmds
 	minioCredentials := flag.String("minioCredentials", "10.0.1.1:9000;minio;minio123", "Minio credentials for uploading/downloading remote firecracker snapshots. Format: <minioAddr>;<minioAccessKey>;<minioSecretKey>")
+	snapshotBucket := flag.String("bucket", "snapshots", "MinIO bucket for remote snapshots")
+	snapshotCacheDir := flag.String("snapshotCacheDir", snapDir, "Local snapshot cache directory")
 	endpoint := flag.String("endpoint", "localhost:8080", "Endpoint for the relay server")
 	chunkSize := flag.Uint64("chunkSize", 512*1024, "Chunk size in bytes for memory file uploads and downloads when chunking is enabled")
 	cacheSize := flag.Uint64("cacheSize", 15000, "Size of the cache for memory file chunks when chunking is enabled")
 	cleaning = flag.Bool("clean", false, "Clean existing snapshots after each invocation")
 	dropCaches = flag.Bool("dropCaches", false, "Drop Linux page caches after each invocation teardown")
-	security := flag.String("security", "none", "Snapshot security mode: none, full")
+	security := flag.String("security", snapshotting.SecurityModeNone, "Snapshot security mode: "+snapshotting.SecurityModes)
 	baseSnap = flag.Bool("baseSnap", false, "Use base snapshot of booted VM for snapshot creation")
 	threads := flag.Int("j", 8, "How many concurrent uploads/downloads to run when transferring snapshots")
 	encryption := flag.Bool("encryption", false, "Enable snapshot encryption")
 	flag.Parse()
+
+	*security = snapshotting.NormalizeSecurityMode(*security)
+	if !snapshotting.IsValidSecurityMode(*security) {
+		log.Fatalf("Invalid snapshot security mode %q. Expected one of: %s", *security, snapshotting.SecurityModes)
+	}
+	if *security == snapshotting.SecurityModeFullDedup && *isWSCoalescing {
+		log.Fatal("full-dedup requires -wsCoalescing=false because coalesced working-set objects are revision-scoped")
+	}
+	if *isWSCompression && !*isWSCoalescing {
+		log.Fatal("-wsCompression requires -wsCoalescing")
+	}
+	if *isChunkCompression && !*isChunkingEnabled {
+		log.Fatal("-chunkCompression requires -chunking")
+	}
+	if (*security == snapshotting.SecurityModeFullDedup || *security == snapshotting.SecurityModeNoImageSharing) && !*isChunkingEnabled {
+		log.Fatalf("%s requires -chunking", *security)
+	}
 
 	imageMap = make(map[string]string)
 	data, err := os.ReadFile("image_map.json")
@@ -301,7 +348,14 @@ func main() {
 		ctriface.WithWSPulling(*isWSEnabled),
 		ctriface.WithWSCoalescing(*isWSCoalescing),
 		ctriface.WithWSRecording(*isWSRecording),
-		ctriface.WithWSCompression(*isWSCompression),
+		ctriface.WithCompression(snapshotting.CompressionConfig{
+			WorkingSet: *isWSCompression,
+			Chunks:     *isChunkCompression,
+			Codec:      snapshotting.CompressionCodecZstd,
+			Level:      *zstdLevel,
+			WSLayout:   *zstdWSLayout,
+			Fetchers:   *zstdFetchers,
+		}),
 		ctriface.WithChunkingEnabled(*isChunkingEnabled),
 		ctriface.WithChunkSize(*chunkSize),
 		ctriface.WithNetPoolSize(*netPoolSize),
@@ -311,7 +365,8 @@ func main() {
 		ctriface.WithMinioAddr(minioAddr),
 		ctriface.WithMinioAccessKey(minioAccessKey),
 		ctriface.WithMinioSecretKey(minioSecretKey),
-		ctriface.WithSnapshotsStorage(snapDir),
+		ctriface.WithSnapshotsBucket(*snapshotBucket),
+		ctriface.WithSnapshotsStorage(*snapshotCacheDir),
 		ctriface.WithShimPoolSize(5),
 		ctriface.WithCacheSize(*cacheSize),
 		ctriface.WithSecurityMode(*security),

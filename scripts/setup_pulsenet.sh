@@ -15,7 +15,7 @@ sudo cp configs/firecracker-containerd/firecracker-runtime.json /etc/containerd/
 ./scripts/stargz/setup_stargz.sh
 
 tmux new -s firecracker -d
-tmux send -t firecracker "sudo PATH=$PATH /usr/local/bin/firecracker-containerd --config /etc/firecracker-containerd/config.toml 2>&1 | tee ~/firecracker_log.txt" ENTER
+tmux send -t firecracker "sudo PATH=$PATH /usr/local/bin/firecracker-containerd --config /etc/firecracker-containerd/config.toml 2>&1 | grep --line-buffered -v 'temporary vsock dial failure' | systemd-cat -t firecracker-containerd" ENTER
 tmux new -s http-address-resolver -d
 tmux send -t http-address-resolver "sudo PATH=$PATH /usr/local/bin/http-address-resolver" ENTER
 tmux new -s demux-snapshotter -d
