@@ -1,4 +1,5 @@
 {
+  "ghcr.io/hyscale-lab/page-probe:latest": "ghcr.io/hyscale-lab/page-probe:esgz",
   "ghcr.io/vhive-serverless/invitro_trace_function:latest": "ghcr.io/leokondrashov/invitro_trace_function_firecracker:esgz",
   "": "ghcr.io/leokondrashov/invitro_trace_function_firecracker:esgz",
   "docker.io/vhiveease/fibonacci-go-mod:latest": "docker-registry.registry.svc.cluster.local:5000/vswarm-local/fibonacci-go:go1.27-stargz",

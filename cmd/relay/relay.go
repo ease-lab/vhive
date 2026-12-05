@@ -22,6 +22,7 @@ import (
 	"github.com/vhive-serverless/vhive/snapshotting"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+	"golang.org/x/sync/singleflight"
 
 	pkghttp "knative.dev/serving/pkg/http"
 )
@@ -43,6 +44,8 @@ var (
 	dropCaches *bool
 	cleanMu    sync.Mutex
 	cleanUsers = make(map[string]int)
+
+	snapshotDownloads singleflight.Group
 )
 
 // In remote-only runs, keep local metadata while an invocation is using it.
@@ -145,7 +148,14 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	} else if ok, err = snapMgr.SnapshotExists(rev); err == nil && ok { // remote case
 		log.Debugf("Using remote snapshot for rev %s", rev)
 		startDownload := time.Now()
-		snap, err = snapMgr.DownloadSnapshot(rev)
+		downloaded, downloadErr, _ := snapshotDownloads.Do(rev, func() (any, error) {
+			if cached, acquireErr := snapMgr.AcquireSnapshot(rev); acquireErr == nil {
+				return cached, nil
+			}
+			return snapMgr.DownloadSnapshot(rev)
+		})
+		snap, _ = downloaded.(*snapshotting.Snapshot)
+		err = downloadErr
 		if err != nil {
 			log.Errorf("DownloadSnapshot error is %v", err)
 		}
